@@ -91,7 +91,7 @@ Native vault writer with FTS5 full-text search. Writes synthesis notes and sessi
 
 ## hooks/
 
-PostToolUse worker hooks: `worker-trace.js` (tool call tracing), `worker-inbox-poll.sh` (inbox polling between actions), `worker-auto-close.sh` (self-terminate on `terminate` message), and `agents-md-lint.js` (AGENTS.md frontmatter validation, also registered as a PreCompact hook).
+PostToolUse worker hooks: `worker-trace.js` (tool call tracing), `worker-inbox-poll.sh` (inbox polling between actions), and `worker-auto-close.sh` (self-terminate on `terminate` message). `agents-md-lint.js` (AGENTS.md frontmatter validation) is not a worker hook: the Advisor session runs it as a PreToolUse Bash commit gate. The worker PreCompact hook only clears the agents-md seen-list.
 
 ## Constraints
 
@@ -173,4 +173,4 @@ A conforming validator reads an `AGENTS.md` file from stdin (or as a path argume
 - Stops after LR-1 if frontmatter is absent (subsequent rules cannot apply).
 - Reports all remaining violations if frontmatter is present (does not stop at first field error).
 
-The linter is implemented in `lib/hooks/agents-md-lint.js` and registered as a `PreCompact` hook in `.claude/settings.json` so it runs automatically before any transcript compaction that could destroy context about `AGENTS.md` state.
+The linter is implemented in `lib/hooks/agents-md-lint.js` and registered in `.claude/settings.json` as a `PreToolUse` Bash hook with `--commit-gate`, so it validates `AGENTS.md` frontmatter before a commit in the Advisor session. It is not a PreCompact hook.

@@ -45,7 +45,12 @@ async function main() {
     stderr: (result.stderr || '').toString().slice(0, 500)
   };
 
-  process.stderr.write(JSON.stringify(summary) + '\n');
+  const text = JSON.stringify(summary);
+  process.stderr.write(text + '\n');
+  // PostToolUse exit-0 stderr never reaches the model; additionalContext on stdout does.
+  process.stdout.write(JSON.stringify({
+    hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: text }
+  }) + '\n');
 }
 
 main().catch(() => {});

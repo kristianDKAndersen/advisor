@@ -12,12 +12,12 @@ function runHook(stdin, env = {}) {
   return spawnSync('node', [HOOK], {
     input: stdin,
     encoding: 'utf8',
-    env: { ...process.env, ...env },
+    env: { ...process.env, INBOX: '', ...env },
   });
 }
 
-function makeInput(tool_name, file_path) {
-  return JSON.stringify({ tool_name, tool_input: { file_path } });
+function makeInput(tool_name, file_path, session_id) {
+  return JSON.stringify({ tool_name, tool_input: { file_path }, ...(session_id ? { session_id } : {}) });
 }
 
 describe('agents-md-context hook — CLI', () => {
@@ -116,8 +116,65 @@ describe('agents-md-context hook — CLI', () => {
   });
 });
 
-// (e) injectWorkerHooks includes the Edit|Write entry for agents-md-context
+describe('agents-md-context hook — once per worker session (M-4)', () => {
+  let tmpDir;
+  beforeAll(() => { tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agents-md-once-')); });
+  afterAll(() => { if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true }); });
+
+  test('injects an AGENTS.md once, then again after the seen-list is cleared', () => {
+    const chan = path.join(tmpDir, 'chan');
+    fs.mkdirSync(chan);
+    fs.writeFileSync(path.join(tmpDir, 'AGENTS.md'), '# once rules\n');
+    const file = path.join(tmpDir, 'x.js');
+    const env = { REPO: tmpDir, INBOX: path.join(chan, 'inbox.jsonl') };
+
+    const first = runHook(makeInput('Edit', file, 'sess-1'), env);
+    expect(JSON.parse(first.stdout).hookSpecificOutput.additionalContext).toContain('once rules');
+    const second = runHook(makeInput('Write', file, 'sess-1'), env);
+    expect(second.status).toBe(0);
+    expect(second.stdout).toBe('');
+
+    fs.rmSync(path.join(chan, 'agents-md-seen-sess-1.json'));
+    const third = runHook(makeInput('Edit', file, 'sess-1'), env);
+    expect(JSON.parse(third.stdout).hookSpecificOutput.additionalContext).toContain('once rules');
+  });
+
+  test('a different session_id re-injects the same AGENTS.md; a missing session_id never dedupes', () => {
+    const chan = path.join(tmpDir, 'chan-sid');
+    fs.mkdirSync(chan);
+    fs.writeFileSync(path.join(tmpDir, 'AGENTS.md'), '# once rules\n');
+    const file = path.join(tmpDir, 'z.js');
+    const env = { REPO: tmpDir, INBOX: path.join(chan, 'inbox.jsonl') };
+    const inject = (sid) => runHook(makeInput('Edit', file, sid), env).stdout;
+
+    expect(inject('sess-a')).toContain('once rules');
+    expect(inject('sess-a')).toBe('');
+    expect(inject('sess-b')).toContain('once rules');
+    expect(inject(undefined)).toContain('once rules');
+    expect(inject(undefined)).toContain('once rules');
+  });
+
+  test('session_id is sanitized so it cannot escape the channel dir', () => {
+    const chan = path.join(tmpDir, 'chan-san');
+    fs.mkdirSync(chan);
+    fs.writeFileSync(path.join(tmpDir, 'AGENTS.md'), '# once rules\n');
+    runHook(makeInput('Edit', path.join(tmpDir, 'w.js'), '../../evil'), { REPO: tmpDir, INBOX: path.join(chan, 'inbox.jsonl') });
+    expect(fs.readdirSync(chan).filter(f => f.startsWith('agents-md-seen-') && f.endsWith('.json')).length).toBe(1);
+    expect(fs.readdirSync(chan).some(f => f.endsWith('.tmp'))).toBe(false);
+  });
+
+  test('a corrupt seen-list does not suppress injection', () => {
+    const chan = path.join(tmpDir, 'chan2');
+    fs.mkdirSync(chan);
+    fs.writeFileSync(path.join(chan, 'agents-md-seen-sess-1.json'), '{"not":"an array"}');
+    fs.writeFileSync(path.join(tmpDir, 'AGENTS.md'), '# once rules\n');
+    const r = runHook(makeInput('Edit', path.join(tmpDir, 'y.js'), 'sess-1'), { REPO: tmpDir, INBOX: path.join(chan, 'inbox.jsonl') });
+    expect(JSON.parse(r.stdout).hookSpecificOutput.additionalContext).toContain('once rules');
+  });
+});
+
 describe('injectWorkerHooks — agents-md-context wiring', () => {
+  // (e) injectWorkerHooks includes the Edit|Write entry for agents-md-context
   test('(e) injectWorkerHooks includes an Edit|Write PreToolUse entry for agents-md-context.js', () => {
     const hooks = injectWorkerHooks({});
     const editWriteEntry = (hooks.PreToolUse || []).find(entry =>
@@ -126,6 +183,30 @@ describe('injectWorkerHooks — agents-md-context wiring', () => {
       entry.hooks.some(h => typeof h.command === 'string' && h.command.includes('agents-md-context.js'))
     );
     expect(editWriteEntry).toBeDefined();
+  });
+
+  test('worker PreCompact has no compactor.js entry', () => {
+    const cmds = (injectWorkerHooks({}).PreCompact || []).flatMap(e => e.hooks.map(h => h.command));
+    expect(cmds.length).toBeGreaterThan(0);
+    expect(cmds.some(c => c.includes('compactor.js'))).toBe(false);
+  });
+
+  test('PreCompact command deletes agents-md-seen-*.json when INBOX is set, exits 0 when unset', () => {
+    const cmd = injectWorkerHooks({}).PreCompact.flatMap(e => e.hooks.map(h => h.command)).find(c => c.includes('agents-md-seen'));
+    expect(cmd).toBeDefined();
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agents-md-precompact-'));
+    try {
+      for (const f of ['agents-md-seen-a.json', 'agents-md-seen-b.json']) fs.writeFileSync(path.join(dir, f), '[]');
+      fs.writeFileSync(path.join(dir, 'inbox.jsonl'), '');
+      const set = spawnSync('bash', ['-c', cmd], { env: { ...process.env, INBOX: path.join(dir, 'inbox.jsonl') } });
+      expect(set.status).toBe(0);
+      expect(fs.readdirSync(dir).sort()).toEqual(['inbox.jsonl']);
+      const env = { ...process.env };
+      delete env.INBOX;
+      expect(spawnSync('bash', ['-c', cmd], { env }).status).toBe(0);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test('(e) agents-md-context entry uses node command and type:command', () => {

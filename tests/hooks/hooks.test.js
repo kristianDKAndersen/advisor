@@ -171,6 +171,8 @@ test('H1: guidance message surfaced to stderr (AT-1.2)', () => {
   expect(result.status).toBe(0);
   expect(result.stderr).toContain('advisor-guidance');
   expect(result.stderr).toContain('async approach');
+  const out = JSON.parse(result.stdout.trim());
+  expect(out.hookSpecificOutput.additionalContext).toContain('async approach');
 });
 
 test('H1: last_seq advances so guidance is not re-delivered (AT-1.3)', () => {

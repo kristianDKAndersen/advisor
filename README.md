@@ -1,6 +1,6 @@
 # Advisor
 
-A strong-model orchestrator for multi-agent task decomposition. Advisor receives a user prompt, decomposes it into scoped worker briefs, summons workers via `bin/summon`, and synthesizes their results into a coherent response. Advisor does not execute work it can delegate.
+A strong-model orchestrator for multi-agent task decomposition. Advisor receives a user prompt, decomposes it into scoped worker briefs, summons workers via `bin/summon`, and synthesizes their results into a coherent response. Advisor delegates when it pays and works directly on short lookups.
 
 For the full orchestration protocol, see `CLAUDE.md`.
 
@@ -57,7 +57,7 @@ bin/
   tournament          # parallel TDD tournament orchestrator (--spec, --strategies, --keep-losers, --dry-run)
 lib/
   channel.js          # append-only JSONL channel: send / recv / tail / synthesize; acquireSeqLock + withSessionLock (mkdir spinlocks with stale-lock recovery for hard-killed processes); Tail class (byte-offset incremental reader)
-  compactor.js        # transcript compaction: repairToolUseResultPairing + 4-phase compactMessages pipeline (prune tool_results → boundary trim → summarize → sanitize); PreCompact hook entry point — rewrites the transcript in place via atomic tmp+rename
+  compactor.js        # library: channel/transcript compaction (repairToolUseResultPairing + 4-phase compactMessages pipeline: prune tool_results, boundary trim, summarize, sanitize); not wired as a PreCompact hook
   episodes.js         # episodic memory: writeEpisode / queryEpisodes over ~/.advisor/memory/episodes.jsonl, keyed by task_hash
   graphify-setup.sh   # one-time graphify pre-index helper — builds the code graph (graphify update . --no-cluster) and installs graphify's auto-rebuild hook
   session.js          # session plumbing: IDs, workspaces, session.json, output-dir logic
@@ -281,13 +281,13 @@ Seven hook commands are registered across five lifecycle events in `.claude/sett
 | Hook command | Event | Matcher | What it does |
 |---|---|---|---|
 | `session-start.js` | `SessionStart` | — | Surfaces a 'vault due (next 14d)' banner (all note types, not just reminders) via `spawnSync`, plus context-handover lines from one scan of `plans/`: `OPEN handover` (newest open, <= 7 days), `STALE handover` (newest open > 7 days), `open handovers: <O> (<S> stale >7d)` (when 2+ open or any stale), `archived <n> resolved handover(s)`, `archived <n> stale open handover(s)` (open and unedited > 30 days are moved to `plans/_archive`; a symlinked `plans/` is refused with `handover scan failed: ELOOP`), `INVALID handover file(s)` (malformed, unreadable or old-empty files, first 5 named), `handover archive failed` and `handover scan failed`. Header format: `lib/handover.js`. |
-| `workspace-guard.js` | `PreToolUse` | `Edit\|Write` | Rejects edits that would write outside the session's designated workspace; prevents accidental clobbering of other sessions' output. |
+| `workspace-guard.js` | `PreToolUse` | `Edit\|Write\|NotebookEdit\|Bash` | Blocks writes INTO `<runs>/<sid>/workspace/` (Edit, Write, NotebookEdit and heuristic Bash writes); prevents editing an ephemeral worker workspace directly. |
 | inline `session.json` updater | `PostToolUse` | `Bash` | Detects `channel.js synthesize` calls by inspecting `CLAUDE_TOOL_INPUT`; extracts `--next` directive and patches `next_action` in `session.json` atomically. |
-| `test-on-edit.js` | `PostToolUse` | `Edit` | Runs the project test suite after any file edit; surfaces test failures inline so the worker sees red/green in the same turn as the edit. |
+| `test-on-edit.js` | `PostToolUse` | `Edit` | Advisor session only (not workers): runs the project test suite after a file edit and reports failures via `additionalContext`. |
 | `stop-telemetry.js` | `Stop` | — | Reads `~/.claude/projects/<encoded-cwd>/<session_id>.jsonl`, sums all four token fields, and appends a record to `~/.advisor/state/token-usage.jsonl` for cross-session cost tracking. Fires reliably for the Advisor's own session but **not** inside worker sessions, which self-terminate via `close-tab` before their turn ends and never emit `Stop`. `bun lib/channel.js synthesize` now accrues telemetry for the worker directly (`lib/telemetry-backfill.js`) as the primary path for worker token counts. |
 | `git add -A && git commit …` | `PreCompact` | — | `git add -A && git commit --no-verify -m "auto-save: pre-compaction checkpoint"` — preserves session state across context resets. Note GH#13572: does not fire on manual `/compact`; run `/pre-compact` first to cover that path manually. |
 
-**Transcript compaction (`lib/compactor.js`):** a standalone PreCompact hook entry point. Invoked directly, it reads `{transcript_path}` from stdin, repairs orphaned `tool_use`/`tool_result` pairing (`repairToolUseResultPairing`), runs the 4-phase `compactMessages` pipeline — prune tool_results → trim to a user-turn boundary within the token budget → summarize → sanitize — and rewrites the transcript in place via atomic tmp+rename. The PreCompact hook registered in `.claude/settings.json` is the git checkpoint above; `compactor.js` is also importable (`compactMessages`, `repairToolUseResultPairing`, `summarizeInStages`) for programmatic compaction.
+**Channel compaction (`lib/compactor.js`):** a library, not a wired PreCompact hook. It exposes `compactMessages`, `repairToolUseResultPairing` and `summarizeInStages`: repair orphaned `tool_use`/`tool_result` pairing, then a 4-phase pipeline (prune tool_results, trim to a user-turn boundary within the token budget, summarize, sanitize). The worker `PreCompact` hook injected into worker settings only clears the agents-md seen-list so `agents-md-context.js` re-injects AGENTS.md after compaction; the Advisor's PreCompact hook is the git checkpoint above.
 
 **Worker hooks (default-on, injected at provision time):** Five hooks in `lib/hooks/` are injected into every worker's ephemeral workspace `.claude/settings.json` by `lib/summon.js` (`injectWorkerHooks`) — they are **not** stored statically in `spawns/*/.claude/settings.json`. The five hooks: `worker-trace.js` (`PostToolUse`), `worker-inbox-poll.sh` (`PostToolUse`), `worker-auto-close.sh` (`PostToolUse`, `Bash`-only), `worker-session-map.sh` (`SessionStart`), and `worker-result-check.js` (`Stop`). `ADVISOR_WORKER_HOOKS=1` is also set in the worker env by the same code path so the `/worker-protocol` skill's manual trace step is automatically skipped. The hooks automate trace/recv/close-tab boilerplate; `/worker-protocol` remains the fallback if hooks are absent.
 
@@ -406,7 +406,7 @@ Coder workspaces are real git worktrees (branch `ws/<sid>`), so uncommitted code
 - **Capture-before-remove.** Before any coder worktree is force-removed, `bin/_worktree-capture.sh` snapshots its changed + untracked files into `$OUTPUT_DIR/worktree-capture/`. Fail-closed: if capture fails, a `CAPTURE_FAILED` marker is written and removal is skipped — un-captured work is never destroyed (operator escape hatch: `ADVISOR_FORCE_REMOVE_UNCAPTURED=1`). Used by both `bin/close-worker-tab` (synthesize-driven teardown) and the orphan reaper. Non-worktree (copyDir) workspaces are a graceful no-op.
 - **Reaper race protection.** `reapStaleWorktrees` (`lib/tmux-runner.js`) captures-then-removes leaked `ws/<sid>` worktrees at module load, capped at 25 per sweep so a leaked backlog can never stall import. Mid-provision worktrees are spared: a worktree with no `session.json` is skipped (provisioning may still be in flight), as is any worktree younger than ~1h (grace floor derived from the sid's unix-timestamp prefix). `bin/summon` exports `ADVISOR_NO_REAPER=1` during provisioning so module loads triggered by summon itself never reap; the test harness sets the same flag via `tests/setup-no-reaper.js` (wired in `bunfig.toml`).
 - **Sentinel ownership validation.** `pollSentinel` (`lib/tmux-runner.js`) validates that the Stop-hook sentinel's JSON payload actually belongs to the polling worker (matches the expected `ownerDir`/`cwd`); a foreign or mismatched payload is discarded rather than accepted, preventing one worker's Stop hook from falsely completing another's poll.
-- **Stale-lock recovery and atomic writes.** The session and seq locks in `lib/channel.js` reclaim locks left behind by hard-killed processes, and `lib/compactor.js` rewrites transcripts via write-temp-then-rename, so a crash mid-operation can neither wedge the channel nor corrupt a transcript.
+- **Stale-lock recovery and atomic writes.** The session and seq locks in `lib/channel.js` reclaim locks left behind by hard-killed processes, and `lib/compactor.js` (a library used for channel compaction) writes via write-temp-then-rename, so a crash mid-operation can neither wedge the channel nor corrupt its output.
 
 ## Advisor model (per worker)
 
@@ -448,7 +448,7 @@ When `bin/summon` composes a worker's bootstrap prompt, it hashes the new goal t
 - **Brief specificity.** Before summoning, confirm two workers can't end up researching the same thing.
 - **Synthesize before moving on.** Run `/synth` on every `result` before spawning a new worker or reporting to the user.
 - **Spawn-fresh for follow-up.** Workers self-terminate; every refinement is a new `bin/summon` call.
-- **Don't do the worker's job.** Delegate all multi-file edits, docs, tests, and code changes — including edits to this repo's own files.
+- **Delegate when it pays.** Delegate parallel tracks, context-heavy reading, multi-file edits and every edit to `lib/`, `bin/` or a prompt file; work directly on lookups of about five tool calls or fewer.
 - **Cascade test for prompt edits.** After editing CLAUDE.md or an agent prompt, run `diff-walker` to check for behavior regressions.
 
 Full guardrails and the complete orchestration protocol are in `CLAUDE.md`.

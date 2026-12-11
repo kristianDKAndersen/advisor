@@ -54,8 +54,10 @@ echo "$NEW_SEQ" > "$SEQ_FILE"
 
 if [[ -n "$GUIDANCE" ]]; then
   echo "[advisor-guidance] $GUIDANCE" >&2
+  # Claude never sees exit-0 stderr; additionalContext reaches it.
+  GUIDANCE="$GUIDANCE" node -e 'process.stdout.write(JSON.stringify({hookSpecificOutput:{hookEventName:"PostToolUse",additionalContext:"[advisor-guidance] "+process.env.GUIDANCE}})+"\n")' 2>/dev/null || true
 fi
 
 if [[ "$TERMINATE" == "1" ]]; then
-  bash "$ADV/bin/close-tab"
+  bash "$ADV/bin/close-tab" >/dev/null
 fi

@@ -97,3 +97,38 @@ test('checkDuplicate via subprocess: absent ADVISOR_SID exits 0 (fail-open)', ()
     expect(r.status).toBe(0);
   }
 });
+
+test('stderr carries the block reason for the loop block (Claude reads stderr only)', () => {
+  const sid = `w7-loop-${Date.now()}`;
+  const input = { command: 'echo stderr-loop' };
+  invoke('Bash', input, sid);
+  invoke('Bash', input, sid);
+  const r = invoke('Bash', input, sid);
+  expect(r.status).toBe(2);
+  expect(r.stderr).toContain('tool-guard: loop detected');
+});
+
+test('stderr carries the block reason for the tool-budget block', () => {
+  const sid = `w7-budget-${Date.now()}`;
+  const env = { ADVISOR_TOOL_BUDGET: '1' };
+  expect(invoke('Bash', { command: 'echo one' }, sid, env).status).toBe(0);
+  const r = invoke('Bash', { command: 'echo two' }, sid, env);
+  expect(r.status).toBe(2);
+  expect(r.stderr).toContain('tool-guard: tool budget exceeded');
+});
+
+test('stderr carries the block reason for protected-path Edit and Bash; Bash command is truncated', () => {
+  const protectedFile = path.join(tmpRuns, 'protected.test.js');
+  const env = { ADVISOR_PROTECTED_TESTS: JSON.stringify([protectedFile]) };
+
+  const edit = invoke('Edit', { file_path: protectedFile }, `w7-edit-${Date.now()}`, env);
+  expect(edit.status).toBe(2);
+  expect(edit.stderr).toContain('tool-guard: blocked Edit');
+
+  const command = `echo ${'x'.repeat(2000)} > ${protectedFile}`;
+  const bash = invoke('Bash', { command }, `w7-bash-${Date.now()}`, env);
+  expect(bash.status).toBe(2);
+  expect(bash.stderr).toContain('tool-guard: blocked Bash write');
+  expect(bash.stderr).not.toContain(command);
+  expect(bash.stderr).toContain(command.slice(0, 500));
+});

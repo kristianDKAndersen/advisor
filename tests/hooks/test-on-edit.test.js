@@ -51,6 +51,13 @@ test('H5: lib/foo.js edit triggers test run, stderr contains JSON result (AT-5.1
   expect(parsed).toHaveProperty('test_file', 'tests/foo.test.js');
   expect(parsed).toHaveProperty('exit_code');
   expect(typeof parsed.exit_code).toBe('number');
+
+  // stdout carries exactly one JSON line whose additionalContext is the summary
+  const outLines = result.stdout.trim().split('\n').filter(Boolean);
+  expect(outLines.length).toBe(1);
+  const out = JSON.parse(outLines[0]);
+  expect(out.hookSpecificOutput.hookEventName).toBe('PostToolUse');
+  expect(JSON.parse(out.hookSpecificOutput.additionalContext)).toEqual(parsed);
 });
 
 // AT-5.2: matching lib file but no corresponding test file — silent, exit 0
@@ -71,6 +78,7 @@ test('H5: lib/bar.js with no test file is silent (AT-5.2)', () => {
 
   expect(result.status).toBe(0);
   expect(result.stderr.trim()).toBe('');
+  expect(result.stdout.trim()).toBe('');
 });
 
 // AT-5.3: unrelated file path — silent, exit 0

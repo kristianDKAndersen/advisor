@@ -131,16 +131,16 @@ describe('branch-guard hook — CLI', () => {
     expect(r.stderr).toBe('');
   });
 
-  test('BG-6: wrong branch blocks with exit 2 and message on stdout', () => {
+  test('BG-6: wrong branch blocks with exit 2 and message on stderr (Claude reads exit-2 reasons from stderr)', () => {
     const r = runHook(
       { tool_name: 'Edit', tool_input: { file_path: '/some/file.js' } },
       { INBOX: INBOX_PATH, CLAUDE_PROJECT_DIR: wrongBranchDir }
     );
     expect(r.status).toBe(2);
-    expect(r.stdout.length).toBeGreaterThan(0);
-    expect(r.stdout).toContain('branch-guard');
-    expect(r.stdout).toContain(`ws/${SID}`);
-    expect(r.stderr).toBe('');
+    expect(r.stderr.length).toBeGreaterThan(0);
+    expect(r.stderr).toContain('branch-guard');
+    expect(r.stderr).toContain(`ws/${SID}`);
+    expect(r.stdout).toBe('');
   });
 
   test('BG-7: Write tool also blocked on wrong branch (exit 2)', () => {
@@ -149,7 +149,46 @@ describe('branch-guard hook — CLI', () => {
       { INBOX: INBOX_PATH, CLAUDE_PROJECT_DIR: wrongBranchDir }
     );
     expect(r.status).toBe(2);
-    expect(r.stdout).toContain('branch-guard');
+    expect(r.stderr).toContain('branch-guard');
+  });
+
+  test('BG-11: NotebookEdit blocked on wrong branch (exit 2, reason on stderr)', () => {
+    const r = runHook(
+      { tool_name: 'NotebookEdit', tool_input: { notebook_path: '/some/nb.ipynb' } },
+      { INBOX: INBOX_PATH, CLAUDE_PROJECT_DIR: wrongBranchDir }
+    );
+    expect(r.status).toBe(2);
+    expect(r.stderr).toContain('branch-guard');
+    expect(r.stderr).toContain('NotebookEdit');
+    expect(r.stdout).toBe('');
+  });
+
+  test('BG-12: NotebookEdit allowed on correct branch (exit 0)', () => {
+    const r = runHook(
+      { tool_name: 'NotebookEdit', tool_input: { notebook_path: '/some/nb.ipynb' } },
+      { INBOX: INBOX_PATH, CLAUDE_PROJECT_DIR: correctBranchDir }
+    );
+    expect(r.status).toBe(0);
+    expect(r.stderr).toBe('');
+  });
+
+  test('BG-13: Bash on wrong branch is not covered (exit 0)', () => {
+    const r = runHook(
+      { tool_name: 'Bash', tool_input: { command: 'ls' } },
+      { INBOX: INBOX_PATH, CLAUDE_PROJECT_DIR: wrongBranchDir }
+    );
+    expect(r.status).toBe(0);
+    expect(r.stderr).toBe('');
+  });
+
+  test('BG-14: coder settings matcher routes Edit, Write and NotebookEdit to branch-guard', () => {
+    const settings = JSON.parse(
+      fs.readFileSync(path.join(REPO_ROOT, 'spawns', 'coder', '.claude', 'settings.json'), 'utf8')
+    );
+    const entry = settings.hooks.PreToolUse.find(e =>
+      e.hooks.some(h => h.command.includes('branch-guard.js'))
+    );
+    expect(entry.matcher.split('|').sort()).toEqual(['Edit', 'NotebookEdit', 'Write']);
   });
 
   test('BG-8: detached HEAD fails-open (exit 0)', () => {

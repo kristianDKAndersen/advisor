@@ -1,0 +1,16 @@
+[
+  {"item":"H-1","name":"control (current map)","rounds":3,"multiplier":1.0},
+  {"item":"H-1","name":"opus bands -> medium","rounds":3,"multiplier":0.8},
+  {"item":"H-1","name":"sonnet bands -> medium","rounds":3,"multiplier":0.8},
+  {"item":"M-5","name":"budget shown (control)","rounds":3,"multiplier":1.0},
+  {"item":"M-5","name":"budget x2","rounds":3,"multiplier":1.0},
+  {"item":"M-5","name":"budget hidden","rounds":3,"multiplier":1.0},
+  {"item":"M-6","name":"timeout control","rounds":3,"multiplier":1.0},
+  {"item":"M-6","name":"timeout x1.5","rounds":3,"multiplier":1.0},
+  {"item":"M-7","name":"notice at 200K (control)","rounds":3,"multiplier":1.0},
+  {"item":"M-7","name":"notice off","rounds":3,"multiplier":1.0},
+  {"item":"L-3","name":"eco on (control)","rounds":3,"multiplier":1.0},
+  {"item":"L-3","name":"ADVISOR_ECO=0","rounds":3,"multiplier":1.2},
+  {"item":"L-4","name":"coder cap 3 files (control)","rounds":3,"multiplier":1.0},
+  {"item":"L-4","name":"coder cap 5 files","rounds":3,"multiplier":1.0}
+]
