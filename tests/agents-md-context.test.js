@@ -16,9 +16,12 @@ function runHook(stdin, env = {}) {
   });
 }
 
-function makeInput(tool_name, file_path, session_id) {
-  return JSON.stringify({ tool_name, tool_input: { file_path }, ...(session_id ? { session_id } : {}) });
+function makeInput(tool_name, file_path, session_id, hook_event_name) {
+  return JSON.stringify({ tool_name, tool_input: { file_path }, ...(session_id ? { session_id } : {}), ...(hook_event_name ? { hook_event_name } : {}) });
 }
+
+const post = (tool, file, sid, env) => runHook(makeInput(tool, file, sid, 'PostToolUse'), env);
+const seenFiles = (dir) => fs.readdirSync(dir).filter(f => f.startsWith('agents-md-seen-'));
 
 describe('agents-md-context hook — CLI', () => {
   let tmpDir;
@@ -130,6 +133,7 @@ describe('agents-md-context hook — once per worker session (M-4)', () => {
 
     const first = runHook(makeInput('Edit', file, 'sess-1'), env);
     expect(JSON.parse(first.stdout).hookSpecificOutput.additionalContext).toContain('once rules');
+    post('Edit', file, 'sess-1', env);
     const second = runHook(makeInput('Write', file, 'sess-1'), env);
     expect(second.status).toBe(0);
     expect(second.stdout).toBe('');
@@ -148,6 +152,7 @@ describe('agents-md-context hook — once per worker session (M-4)', () => {
     const inject = (sid) => runHook(makeInput('Edit', file, sid), env).stdout;
 
     expect(inject('sess-a')).toContain('once rules');
+    post('Edit', file, 'sess-a', env);
     expect(inject('sess-a')).toBe('');
     expect(inject('sess-b')).toContain('once rules');
     expect(inject(undefined)).toContain('once rules');
@@ -158,7 +163,8 @@ describe('agents-md-context hook — once per worker session (M-4)', () => {
     const chan = path.join(tmpDir, 'chan-san');
     fs.mkdirSync(chan);
     fs.writeFileSync(path.join(tmpDir, 'AGENTS.md'), '# once rules\n');
-    runHook(makeInput('Edit', path.join(tmpDir, 'w.js'), '../../evil'), { REPO: tmpDir, INBOX: path.join(chan, 'inbox.jsonl') });
+    const env = { REPO: tmpDir, INBOX: path.join(chan, 'inbox.jsonl') };
+    post('Edit', path.join(tmpDir, 'w.js'), '../../evil', env);
     expect(fs.readdirSync(chan).filter(f => f.startsWith('agents-md-seen-') && f.endsWith('.json')).length).toBe(1);
     expect(fs.readdirSync(chan).some(f => f.endsWith('.tmp'))).toBe(false);
   });
@@ -173,7 +179,62 @@ describe('agents-md-context hook — once per worker session (M-4)', () => {
   });
 });
 
+describe('agents-md-context hook — marked seen only after the tool ran', () => {
+  let tmpDir;
+  beforeAll(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agents-md-post-'));
+    fs.writeFileSync(path.join(tmpDir, 'AGENTS.md'), '# post rules\n');
+  });
+  afterAll(() => { if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true }); });
+  const setup = (name) => {
+    const chan = path.join(tmpDir, name);
+    fs.mkdirSync(chan);
+    return { chan, file: path.join(tmpDir, 'f.js'), env: { REPO: tmpDir, INBOX: path.join(chan, 'inbox.jsonl') } };
+  };
+
+  test('PreToolUse injects but writes no seen file', () => {
+    const { chan, file, env } = setup('c1');
+    const r = runHook(makeInput('Edit', file, 's1', 'PreToolUse'), env);
+    expect(r.stdout).toContain('post rules');
+    expect(seenFiles(chan)).toEqual([]);
+  });
+
+  test('Pre with no Post (sibling block), then Pre again: injects again', () => {
+    const { file, env } = setup('c2');
+    expect(runHook(makeInput('Edit', file, 's1', 'PreToolUse'), env).stdout).toContain('post rules');
+    expect(runHook(makeInput('Edit', file, 's1', 'PreToolUse'), env).stdout).toContain('post rules');
+  });
+
+  test('Pre, Post, Pre: second Pre is silent', () => {
+    const { file, env } = setup('c3');
+    expect(runHook(makeInput('Edit', file, 's1', 'PreToolUse'), env).stdout).toContain('post rules');
+    const p = post('Edit', file, 's1', env);
+    expect(p.status).toBe(0);
+    expect(p.stdout).toBe('');
+    expect(runHook(makeInput('Edit', file, 's1', 'PreToolUse'), env).stdout).toBe('');
+  });
+
+  test('PostToolUse without INBOX or session_id: exit 0, no file, no stdout', () => {
+    const { chan, file, env } = setup('c4');
+    const noInbox = post('Edit', file, 's1', { REPO: tmpDir });
+    const noSid = post('Edit', file, undefined, env);
+    for (const r of [noInbox, noSid]) {
+      expect(r.status).toBe(0);
+      expect(r.stdout).toBe('');
+    }
+    expect(seenFiles(chan)).toEqual([]);
+  });
+});
+
 describe('injectWorkerHooks — agents-md-context wiring', () => {
+  test('injectWorkerHooks has a PostToolUse Edit|Write entry for agents-md-context.js', () => {
+    const entry = (injectWorkerHooks({}).PostToolUse || []).find(e =>
+      e.matcher === 'Edit|Write' &&
+      e.hooks.some(h => h.type === 'command' && h.command === 'node $ADV/lib/hooks/agents-md-context.js')
+    );
+    expect(entry).toBeDefined();
+  });
+
   // (e) injectWorkerHooks includes the Edit|Write entry for agents-md-context
   test('(e) injectWorkerHooks includes an Edit|Write PreToolUse entry for agents-md-context.js', () => {
     const hooks = injectWorkerHooks({});
