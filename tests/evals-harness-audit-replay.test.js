@@ -127,6 +127,35 @@ test('--execute excludes outward-facing tasks and reports the count', () => {
   expect(s.join('\n')).not.toContain('deploy');
 });
 
+test('--execute excludes every browser-agent case, whatever its task text says', () => {
+  const f = fixture({ full: true });
+  fs.mkdirSync(path.join(f.runs, 'w1', 'channel'), { recursive: true });
+  fs.writeFileSync(path.join(f.runs, 'w1', 'meta.json'), JSON.stringify({ sid: 'w1', claudeSessionId: 'u-w1', agent: 'browser', task: 'fill in the form once', intelligence: 85 }));
+  fs.appendFileSync(f.cases, JSON.stringify({ sid: 'w1' }) + '\n');
+  const r = exec(f, 'ADVISOR_ECO=0');
+  expect(r.status).toBe(0);
+  expect(r.stderr).toContain('excluded 1');
+  const s = calls(f).filter((l) => l.startsWith('summon'));
+  expect(s.length).toBe(3);
+  expect(s.join('\n')).not.toContain('browser');
+});
+
+test('--execute terminates a replay that asks a question (observe exit 4) and logs it, then continues', () => {
+  const f = fixture({ full: true });
+  fs.writeFileSync(f.observe, `#!/bin/sh\necho "observe $*" >> "${f.log}"\n[ "$1" = r2 ] && exit 4\nexit 0\n`, { mode: 0o755 });
+  const term = path.join(f.d, 'term-stub');
+  fs.writeFileSync(term, `#!/bin/sh\necho "terminate $*" >> "${f.log}"\n`, { mode: 0o755 });
+  const r = run(f, ['--arm', 'ADVISOR_ECO=0', '--cases', f.cases, '--execute'], {
+    ADVISOR_EVAL_BUDGET_USD: '1000', ADVISOR_EVAL_SUMMON: f.summon, ADVISOR_EVAL_OBSERVE: f.observe, ADVISOR_EVAL_TERMINATE: term,
+  });
+  expect(r.status).toBe(0);
+  expect(calls(f).filter((l) => l.startsWith('terminate'))).toEqual(['terminate r2']);
+  expect(calls(f).filter((l) => l.startsWith('summon')).length).toBe(3);
+  const lines = r.stdout.trim().split('\n').map((l) => JSON.parse(l));
+  expect(lines.find((l) => l.replay_sid === 'r2').observe).toBe('question');
+  expect(lines.find((l) => l.replay_sid === 'r1').observe).toBe('done');
+});
+
 test('--execute stops without launching more when summon returns no sid', () => {
   const f = fixture({ full: true });
   fs.writeFileSync(f.summon, '#!/bin/sh\necho "summon $*" >> "' + f.log + '"\necho nope\n', { mode: 0o755 });

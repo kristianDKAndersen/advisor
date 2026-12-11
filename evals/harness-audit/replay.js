@@ -11,8 +11,11 @@ const { entryCost, sessionCosts } = require('./estimate-cost');
 
 const SUMMON = path.join(__dirname, '..', '..', 'bin', 'summon');
 const OBSERVE = path.join(__dirname, '..', '..', 'bin', 'advisor-observe');
+const TERMINATE = path.join(__dirname, '..', '..', 'bin', 'advisor-terminate');
+const OBSERVE_STATUS = { 0: 'done', 1: 'blocked', 2: 'timeout', 3: 'stalled', 4: 'question' };
 const MANUAL = new Set(['M-7', 'L-4']); // Advisor-session / doctrine items: no flag or env to replay, controls included
 const OUTWARD = /push|pull request|\bPR\b|\bgh\s|jira|ticket|deploy|publish/i; // tasks that act on live repos or tickets
+const OUTWARD_AGENTS = new Set(['browser']); // acts in the user's signed-in Chrome on live sites; no task text makes that safe to replay
 const DEFAULT_TIMEOUT = 1500;
 const MIN_TIMEOUT = 60;
 const MAX_TIMEOUT = 3600;
@@ -101,10 +104,10 @@ function main(argv) {
   for (const c of cases) {
     const meta = readMeta(runsDir, c.sid);
     if (!meta || !meta.agent || !meta.task) { process.stderr.write(`replay: skip ${c.sid} (no meta/task)\n`); continue; }
-    if (OUTWARD.test(meta.task)) { excluded++; continue; }
+    if (OUTWARD_AGENTS.has(meta.agent) || OUTWARD.test(meta.task)) { excluded++; continue; }
     plan.push({ sid: c.sid, cmd: buildCommand(arm, meta) });
   }
-  if (excluded) process.stderr.write(`replay: excluded ${excluded} outward-facing case(s) (push/PR/jira/deploy/publish)\n`);
+  if (excluded) process.stderr.write(`replay: excluded ${excluded} outward-facing case(s) (browser agent, push/PR/jira/deploy/publish)\n`);
 
   if (!argv.includes('--execute')) {
     for (const p of plan) console.log(render(p.cmd));
@@ -123,9 +126,15 @@ function main(argv) {
     const r = spawnSync(process.env.ADVISOR_EVAL_SUMMON || SUMMON, p.cmd.args, { env: { ...process.env, ...p.cmd.env }, encoding: 'utf8' });
     let replaySid = null;
     try { replaySid = JSON.parse(r.stdout).sid; } catch (_) {}
-    console.log(JSON.stringify({ case: p.sid, replay_sid: replaySid, exit: r.status }));
-    if (!replaySid) fail(`no sid from summon for case ${p.sid}; stopping so workers are not flooded`);
-    spawnSync(process.env.ADVISOR_EVAL_OBSERVE || OBSERVE, [replaySid], { stdio: 'ignore' }); // serial: wait for result
+    if (!replaySid) {
+      console.log(JSON.stringify({ case: p.sid, replay_sid: null, exit: r.status }));
+      fail(`no sid from summon for case ${p.sid}; stopping so workers are not flooded`);
+    }
+    // Serial: wait past the 3600s worker ceiling. A replay has nobody to answer a question, so stop it.
+    const o = spawnSync(process.env.ADVISOR_EVAL_OBSERVE || OBSERVE, [replaySid, '--max-wait', '3700'], { stdio: 'ignore' });
+    const observe = OBSERVE_STATUS[o.status] || `exit ${o.status}`;
+    if (observe === 'question' || observe === 'stalled') spawnSync(process.env.ADVISOR_EVAL_TERMINATE || TERMINATE, [replaySid], { stdio: 'ignore' });
+    console.log(JSON.stringify({ case: p.sid, replay_sid: replaySid, exit: r.status, observe }));
   }
 }
 
