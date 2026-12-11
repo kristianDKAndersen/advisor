@@ -8,6 +8,7 @@ const path = require('path');
 const { spawnSync } = require('child_process');
 const { readTokenUsage, lastPerSid } = require('../../bin/advisor-cost');
 const { entryCost, sessionCosts } = require('./estimate-cost');
+const { transcriptPathFor, sumTranscriptUsage } = require('../../lib/telemetry-backfill');
 
 const SUMMON = path.join(__dirname, '..', '..', 'bin', 'summon');
 const OBSERVE = path.join(__dirname, '..', '..', 'bin', 'advisor-observe');
@@ -70,8 +71,13 @@ function collect(sids, runsDir, stateDir) {
       if (rows.length) verdict = JSON.parse(rows[rows.length - 1].body).verdict || 'no_verdict';
     } catch (_) {}
     const e = meta && meta.claudeSessionId && last.get(meta.claudeSessionId);
-    const cost = e && e.by_model ? entryCost(e) : null;
-    return { sid, verdict, cost_usd: cost ? cost.cost : null, by_class: cost ? cost.cls : null };
+    let cost = e && e.by_model ? entryCost(e) : null;
+    let source = cost ? 'accrued' : null;
+    if (!cost && meta && meta.workspace && meta.claudeSessionId) { // not backfilled yet: price the transcript
+      const live = sumTranscriptUsage(transcriptPathFor(meta.workspace, meta.claudeSessionId));
+      if (live && live.by_model && Object.keys(live.by_model).length) { cost = entryCost(live); source = 'live'; }
+    }
+    return { sid, verdict, cost_usd: cost ? cost.cost : null, by_class: cost ? cost.cls : null, cost_source: source };
   });
 }
 

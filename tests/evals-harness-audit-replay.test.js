@@ -90,7 +90,24 @@ test('collect prints verdict and cost per sid as JSONL', () => {
   expect(a.sid).toBe('a1');
   expect(a.verdict).toBe('complete');
   expect(a.cost_usd).toBeGreaterThan(0);
-  expect(b).toMatchObject({ sid: 'a2', verdict: 'no_verdict', cost_usd: null });
+  expect(b).toMatchObject({ sid: 'a2', verdict: 'no_verdict', cost_usd: null, cost_source: null });
+  expect(a.cost_source).toBe('accrued');
+});
+
+test('collect prices an unaccrued sid from its live transcript', () => {
+  const f = fixture();
+  const ws = path.join(f.d, 'ws-a2');
+  const meta = JSON.parse(fs.readFileSync(path.join(f.runs, 'a2', 'meta.json'), 'utf8'));
+  fs.writeFileSync(path.join(f.runs, 'a2', 'meta.json'), JSON.stringify({ ...meta, workspace: ws }));
+  const projects = path.join(f.d, 'projects');
+  const tdir = path.join(projects, ws.replace(/[/.]/g, '-'));
+  fs.mkdirSync(tdir, { recursive: true });
+  const msg = { message: { id: 'm1', role: 'assistant', model: 'claude-opus-5-5', usage: { input_tokens: 1e6, output_tokens: 0 } } };
+  fs.writeFileSync(path.join(tdir, 'u-a2.jsonl'), JSON.stringify(msg) + '\n');
+  const r = run(f, ['collect', 'a2'], { ADVISOR_CLAUDE_PROJECTS_DIR: projects });
+  const b = JSON.parse(r.stdout.trim());
+  expect(b.cost_source).toBe('live');
+  expect(b.cost_usd).toBeGreaterThan(0);
 });
 
 const exec = (f, arm, args = []) =>
