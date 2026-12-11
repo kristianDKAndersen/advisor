@@ -178,12 +178,17 @@ if [[ "$BACKEND" == "rex" && ( -z "$TUI" || "${ADVISOR_TMUX_MULTIPLEX:-}" == "1"
     echo "$META"
     exit 0
   fi
-  # Only exit 3 (nothing spawned) may fall back; otherwise some workers already run in rex.
+  # Exit 3 = nothing spawned. Other exits fall back only if no session's backend marker says rex
+  # (a crash before the runner's main writes none). The runner writes a marker only after that sid's supervisor spawned.
   if [[ "$REX_RC" != "3" ]]; then
-    echo "[summon] rex launch failed after spawning workers for sid=$SID (exit $REX_RC)" >&2
-    exit 1
+    if printf '%s' "$META" | node -e 'const fs=require("fs"),path=require("path");const m=JSON.parse(fs.readFileSync(0,"utf8"));for(const s of (m.sessions||[m])){try{if(fs.readFileSync(path.join(path.dirname(s.launchScript),"backend"),"utf8").includes("rex"))process.exit(0);}catch(_){}}process.exit(1);'; then
+      echo "[summon] rex launch failed after spawning workers for sid=$SID (exit $REX_RC)" >&2
+      exit 1
+    fi
+    echo "[summon] rex launch failed (exit $REX_RC), nothing spawned; falling back to tmux" >&2
+  else
+    echo "[summon] rex launch failed for sid=$SID, falling back to tmux (set ADVISOR_BACKEND=tmux to skip rex)" >&2
   fi
-  echo "[summon] rex launch failed for sid=$SID, falling back to tmux (set ADVISOR_BACKEND=tmux to skip rex)" >&2
   NO_TIMELINE=1
 fi
 

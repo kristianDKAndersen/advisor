@@ -1,7 +1,7 @@
 ---
 scope: "Root of the advisor repo — overall architecture, entrypoints, and cross-cutting rules"
-last_updated_by: "sid:1794231866-469924 seq:1"
-last_updated_ts: "2026-11-09T13:45:06Z"
+last_updated_by: "sid:1796993755-a0c5c1 seq:1"
+last_updated_ts: "2026-12-11T12:58:03Z"
 ---
 
 # Advisor — Root
@@ -46,3 +46,11 @@ Opt-in native backend that runs workers as panes in the user's herdr session ins
 - `lib/worker-backend.js`, `lib/herdr-client.js`, `lib/herdr-panes.js`, `lib/herdr-runner.js` - see `lib/AGENTS.md`; tests in `tests/AGENTS.md`
 - a pane is closed only on a matching `advisor_sid` token; product code never closes a tab or workspace and never stops the herdr server
 - `bin/summon` exits 1 when the gate is set and herdr is unreachable; there is no tmux fallback
+
+## Rex worker backend
+
+Default backend when a Rex binary resolves; tmux is the fallback (`ADVISOR_BACKEND=tmux` or legacy `ADVISOR_TMUX=1`). Selection, env vars and fallbacks are in `README.md` ("Worker backend").
+
+- `lib/worker-backend.js` (`resolveBackend`, `resolveRexBin`), `lib/rex-runner.js` (supervisor), `bin/advisor-schedule` (rex branch) - see `lib/AGENTS.md`
+- workers run as `--keep-open` blocks in the rex session `advisor`; the worker env travels in a 0600 file, never argv, and every rex call that may autostart a server drops the claude-in-claude vars
+- `bin/summon` falls back to tmux when the rex runner exits 3 (nothing spawned), or exits otherwise before any sid's `backend` marker says rex; a failure after a spawn exits 1 and never falls back, so no worker runs twice

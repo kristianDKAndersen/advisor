@@ -546,6 +546,66 @@ describe('classifySessionDir - rex-runner.log', () => {
     expect(v.evidence).toMatch(/Command failed: rex run/);
   });
 
+  test('r2 m2: per-second probe failures followed by a sealed pane-died outbox are not retryable', async () => {
+    const { makeCtx, blockState } = require('../lib/rex-runner');
+    const lines = [];
+    const ctx = makeCtx({ rexBin: '/fake/rex', globalArgs: [], exec: async () => ({ code: 4, stdout: '', stderr: 'no server' }), log: (l) => lines.push(l) });
+    await blockState(ctx, 'block:1');
+    await blockState(ctx, 'block:1');
+    const dir = makeSessionDir();
+    writeRexLog(dir, lines.join('\n') + '\n[rex-runner] worker ended reason=pane-died sid=abc block=block:1\n');
+    writeOutbox(dir, [paneDied]);
+    const v = classifySessionDir(dir);
+    expect(v.category).toBe('pane-death');
+    expect(v.transient).toBe(false);
+  });
+
+  test('r2 m2: a terminal "Command failed: rex block close" line from a real call is still retryable', async () => {
+    const { makeCtx } = require('../lib/rex-runner');
+    const lines = [];
+    const ctx = makeCtx({ rexBin: '/fake/rex', globalArgs: [], exec: async () => ({ code: 4, stdout: '', stderr: 'no server' }), log: (l) => lines.push(l) });
+    await ctx.rex(['block', 'close', 'block:1'], { autostart: false });
+    const dir = makeSessionDir();
+    writeRexLog(dir, lines.join('\n') + '\n[rex-runner] worker ended reason=pane-died sid=abc block=block:1\n');
+    writeOutbox(dir, [paneDied]);
+    const v = classifySessionDir(dir);
+    expect(v.category).toBe('pane-death');
+    expect(v.transient).toBe(true);
+    expect(v.evidence).toMatch(/Command failed: rex block/);
+  });
+
+  test('r3 M3: an anchored split that exits 3 and then succeeds on retry does not make a later pane-died retryable', async () => {
+    const { spawnHeadlessRex } = require('../lib/rex-runner');
+    const dir = makeSessionDir();
+    fs.mkdirSync(path.join(dir, 'channel'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'launch.sh'), '#!/bin/bash\n');
+    fs.writeFileSync(path.join(dir, 'prompt.txt'), 'x');
+    const lines = [];
+    let gone = false;
+    const exec = async (bin, argv) => {
+      const a = argv[0] === '--autostart=false' ? argv.slice(1) : argv;
+      if (a[0] === 'ls') return { code: 0, stdout: JSON.stringify([{ session_id: 'session:s1', label: 'advisor' }]), stderr: '' };
+      if (a[0] === 'block' && a[1] === 'ls') return { code: 1, stdout: '', stderr: 'transient' };
+      if (a[0] === 'run' && a.includes('--split')) return { code: 3, stdout: '', stderr: 'anchor gone' };
+      if (a[0] === 'run') { const f = a[a.indexOf('_') + 1]; setTimeout(() => { try { fs.unlinkSync(f); } catch (_) { /* gone */ } gone = true; }, 5); return { code: 0, stdout: JSON.stringify({ window_id: 'window:w', block_ids: ['block:1'] }), stderr: '' }; }
+      if (a[0] === 'block' && a[1] === 'call') return gone ? { code: 3, stdout: '', stderr: 'gone' } : { code: 0, stdout: '{"last_exit":null}', stderr: '' };
+      return { code: 0, stdout: '', stderr: '' };
+    };
+    const savedHome = process.env.HOME;
+    process.env.HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'fc-home-'));
+    try {
+      await expect(spawnHeadlessRex({
+        sid: 'abc', agent: 'coder', launchScript: path.join(dir, 'launch.sh'), promptFile: path.join(dir, 'prompt.txt'), logFile: path.join(dir, 'claude.log'),
+        timeoutMs: 5000, env: { PATH: '/usr/bin:/bin', ADVISOR_TMUX_MULTIPLEX: '1' }, rexBin: '/fake/rex', globalArgs: [], exec,
+        lockDir: path.join(dir, 'lock'), cwd: dir, envFileWaitMs: 50, log: (l) => lines.push(l),
+      })).rejects.toThrow(/pane-died/);
+    } finally { process.env.HOME = savedHome; }
+    writeRexLog(dir, lines.join('\n') + '\n');
+    const v = classifySessionDir(dir);
+    expect(v.category).toBe('pane-death');
+    expect(v.transient).toBe(false);
+  });
+
   test('rex-runner.log without markers stays deterministic', () => {
     const dir = makeSessionDir();
     writeRexLog(dir, '[rex-runner] spawn sid=abc block=block:1\n');

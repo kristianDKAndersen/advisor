@@ -154,12 +154,13 @@ test('m7: rex backend with a missing REX_BIN path falls back to tmux (no rex: li
   expect(result.stdout).not.toContain('rex:');
 });
 
-test('m8: rex inner command exports ADVISOR_* variables of the caller', () => {
+test('m8/m3: rex run line carries no ADVISOR_ values; they travel in an env file the block sources', () => {
   const stubDir = fs.mkdtempSync(path.join(os.tmpdir(), 'adv-sched-m8-'));
   fs.writeFileSync(path.join(stubDir, 'rex'), '#!/bin/sh\n', { mode: 0o755 });
   const result = runDryRun(['--sid', 'm8-sid', '--interval', '30s', '--task', 't'],
-    { ADVISOR_BACKEND: 'rex', ADVISOR_REX_BIN: path.join(stubDir, 'rex'), ADVISOR_M8_PROBE: 'a b' });
+    { ADVISOR_BACKEND: 'rex', ADVISOR_REX_BIN: path.join(stubDir, 'rex'), ADVISOR_M8_PROBE: 'probe-value-xyz' });
   const rexLine = result.stdout.split('\n').find((l) => l.startsWith('rex:'));
-  expect(rexLine).toContain('ADVISOR_M8_PROBE');
-  expect(rexLine).toContain('ADVISOR_BACKEND');
+  expect(rexLine).toMatch(/exit\\? 97/);
+  expect(rexLine).not.toContain('probe-value-xyz');
+  expect(rexLine).not.toContain('ADVISOR_M8_PROBE');
 });

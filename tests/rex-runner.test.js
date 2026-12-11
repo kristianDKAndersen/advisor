@@ -48,33 +48,45 @@ function testEnv() {
 
 // Fake rex exec: `state` drives block-call/process; `onRun` sees the env file the runner wrote.
 // `consume` simulates the block sourcing and deleting the env file; `runFail` makes `rex run` exit non-zero.
-function makeFake({ state = 'alive', onRun, consume = true, runFail = false, blocks = [] } = {}) {
-  const f = { calls: [], noStart: [], closedIds: [], state, envText: null, envMode: null, runArgv: null };
+function makeFake({ state = 'alive', onRun, consume = true, runFail = false, blocks = [], runDelayMs = 0, onCapture, states = {} } = {}) {
+  const f = { calls: [], noStart: [], closedIds: [], state, states, envText: null, envMode: null, runArgv: null, runArgvs: [], timeouts: [] };
   f.exec = async (bin, rawArgv) => {
     let argv = rawArgv;
     if (argv[0] === '--autostart=false') { argv = argv.slice(1); f.noStart.push(argv[0]); }
+    if (argv[0] === '--timeout') { f.timeouts.push(`${argv[2]} ${argv[3]} ${argv[1]}`); argv = argv.slice(2); }
+    const sv = rawArgv.indexOf('-S');
+    if (sv >= 0 && /^unix:(?!\/\/)/.test(rawArgv[sv + 1] || '')) return { code: 2, stdout: '', stderr: 'invalid server' };
     f.calls.push(argv);
     switch (argv[0]) {
       case 'ls': return { code: 0, stdout: '[]', stderr: '' };
       case 'new': return { code: 0, stdout: JSON.stringify({ session_id: 'session:s1' }), stderr: '' };
       case 'run': {
         f.runArgv = argv;
+        f.runArgvs.push(argv);
+        if (argv.includes('--split') && !blocks.some((b) => b.block_id === argv[argv.indexOf('-b') + 1])) return { code: 3, stdout: '', stderr: 'block target not found' };
         const envFile = argv[argv.indexOf('_') + 1];
         f.envText = fs.readFileSync(envFile, 'utf8');
         f.envMode = fs.statSync(envFile).mode & 0o777;
         f.envFile = envFile;
         if (onRun) onRun(f);
         if (consume) setTimeout(() => { try { fs.unlinkSync(envFile); } catch (_) { /* gone */ } }, 5);
+        if (runDelayMs) await new Promise((r) => setTimeout(r, runDelayMs));
         if (runFail) return { code: 1, stdout: '', stderr: 'rex: request timed out' };
         return { code: 0, stdout: JSON.stringify({ window_id: 'window:w1', block_ids: ['block:b1'], revision: 1 }), stderr: '' };
       }
       case 'block':
-        if (argv[1] === 'ls') return { code: 0, stdout: JSON.stringify({ blocks }), stderr: '' };
+        if (argv[1] === 'ls') {
+          if (!argv.includes('-s')) return { code: 2, stdout: '', stderr: 'rex block ls --json requires one session. Pass -s SESSION' };
+          return { code: 0, stdout: JSON.stringify({ blocks }), stderr: '' };
+        }
         if (argv[1] === 'close') { f.closed = true; f.closedIds.push(argv[2]); f.state = 'gone'; return { code: 0, stdout: '', stderr: '' }; }
-        if (f.state === 'gone') return { code: 3, stdout: '', stderr: 'not found' };
-        return { code: 0, stdout: f.state === 'exited' ? '{"last_exit":{"exit_code":0}}' : '{"last_exit":null}', stderr: '' };
+        { const st = f.states[argv[3]] || f.state;
+          if (st === 'gone') return { code: 3, stdout: '', stderr: 'not found' };
+          return { code: 0, stdout: st === 'exited' ? '{"last_exit":{"exit_code":0}}' : '{"last_exit":null}', stderr: '' }; }
       case 'capture':
-        return f.state === 'gone' ? { code: 3, stdout: '', stderr: 'not found' } : { code: 0, stdout: 'SCREEN-TEXT\n', stderr: '' };
+        { const res = f.state === 'gone' ? { code: 3, stdout: '', stderr: 'not found' } : { code: 0, stdout: 'SCREEN-TEXT\n', stderr: '' };
+          if (onCapture) onCapture(f);
+          return res; }
       default: return { code: 1, stdout: '', stderr: 'unexpected ' + argv[0] };
     }
   };
@@ -262,13 +274,18 @@ describe('rex-runner BLOCK_SCRIPT and CLI (stubs only)', () => {
     fs.writeFileSync(stub, [
       '#!/bin/bash',
       'echo "$*" >> "$STUB_LOG"',
+      'for x in "$@"; do case "$x" in unix:/[!/]*) echo "invalid server $x" >&2; exit 2;; esac; done',
       'a=("$@"); [ "${a[0]}" = "--autostart=false" ] && a=("${a[@]:1}")',
       'case "${a[0]}" in',
       '  ls) echo "[]";;',
       '  new) echo \'{"session_id":"session:s1"}\';;',
-      '  run) echo \'{"window_id":"window:w1","block_ids":["block:b1"]}\';;',
+      '  run) [ -n "$STUB_RUN_SLEEP" ] && sleep "$STUB_RUN_SLEEP"; [ -n "$STUB_RUN_FAIL" ] && { echo "request timed out" >&2; exit 1; }; echo \'{"window_id":"window:w1","block_ids":["block:b1"]}\';;',
       '  capture) echo SCREEN;;',
-      '  block) [ "${a[1]}" = "close" ] && exit "${STUB_CLOSE_EXIT:-0}"; echo \'{"last_exit":null}\';;',
+      '  block) case "${a[1]}" in',
+      '    close) exit "${STUB_CLOSE_EXIT:-0}";;',
+      '    ls) case " ${a[*]} " in *" -s "*) echo "{\\"blocks\\":[{\\"block_id\\":\\"block:stray\\",\\"label\\":\\"$STUB_LABEL\\"}]}";; *) echo "requires one session. Pass -s SESSION" >&2; exit 2;; esac;;',
+      '    *) echo \'{"last_exit":null}\';;',
+      '  esac;;',
       'esac',
       '',
     ].join('\n'), { mode: 0o755 });
@@ -304,6 +321,303 @@ describe('rex-runner BLOCK_SCRIPT and CLI (stubs only)', () => {
     expect(fs.existsSync(path.join(run.runDir, 'runner.json'))).toBe(true);
     expect(fs.readdirSync(run.runDir).filter((f) => f.startsWith('rex-env-'))).toEqual([]);
   }, 20000);
+
+  const rexRunnerJs = path.join(import.meta.dir, '..', 'lib', 'rex-runner.js');
+  const baseEnv = (extra) => ({ PATH: process.env.PATH, HOME: process.env.HOME, ADVISOR_RUNS_ROOT: path.join(tmp, 'runs'), ...extra });
+  const meta1 = (r) => ({ sid: r.sid, launchScript: r.launchScript, promptFile: r.promptFile });
+  const cliLaunch = (meta) => spawnSync(process.execPath, [rexRunnerJs, '--launch-from-meta', '--agent', 'coder', '--timeout-ms', '800'], {
+    encoding: 'utf8', input: JSON.stringify(meta),
+    env: baseEnv({ ADVISOR_REX_BIN: mkStub(), ADVISOR_REX_LOCK_DIR: path.join(tmp, `lock-${++n}`), STUB_LOG: path.join(tmp, `stub-log-${++n}`) }),
+  });
+
+  test('r2 M1: ensemble whose 2nd runDir is missing exits 1 (a worker already runs), not 3', async () => {
+    const a = mkRun();
+    const b = mkRun();
+    fs.rmSync(b.runDir, { recursive: true });
+    const r = cliLaunch({ sessions: [meta1(a), meta1(b)] });
+    expect(r.status).toBe(1);
+    await new Promise((res) => setTimeout(res, 2500)); // let the spawned supervisor reach its 800ms timeout
+  }, 20000);
+
+  test('r2 M1: a single session whose launch fails exits 3 and leaves no backend marker', () => {
+    const a = mkRun();
+    fs.mkdirSync(path.join(a.runDir, 'rex-runner.log')); // openSync of the log fails with EISDIR
+    const r = cliLaunch(meta1(a));
+    expect(r.status).toBe(3);
+    expect(fs.existsSync(path.join(a.runDir, 'backend'))).toBe(false);
+  });
+
+  async function sigtermWhileRunPending(runFail) {
+    const run = mkRun();
+    const stubLog = path.join(tmp, `stub-log-${++n}`);
+    fs.writeFileSync(stubLog, '');
+    const child = spawn(process.execPath, [rexRunnerJs, '--run', '--sid', run.sid, '--agent', 'coder', '--launch-script', run.launchScript,
+      '--prompt-file', run.promptFile, '--timeout-ms', '60000'], {
+      stdio: 'ignore',
+      env: baseEnv({ ADVISOR_REX_BIN: mkStub(), ADVISOR_REX_LOCK_DIR: path.join(tmp, `lock-${++n}`), STUB_LOG: stubLog, STUB_RUN_SLEEP: '1.5', STUB_LABEL: `coder-${run.sid}`, ...(runFail ? { STUB_RUN_FAIL: '1' } : {}) }),
+    });
+    const exited = new Promise((r) => child.on('exit', r));
+    for (let i = 0; i < 200 && !/^run /m.test(fs.readFileSync(stubLog, 'utf8')); i++) await new Promise((r) => setTimeout(r, 50));
+    expect(fs.existsSync(path.join(run.runDir, 'runner.json'))).toBe(false);
+    child.kill('SIGTERM');
+    await exited;
+    return { run, log: fs.readFileSync(stubLog, 'utf8') };
+  }
+
+  test('r2 M4a: SIGTERM while rex run is pending waits for it, then captures and closes the new block', async () => {
+    const { run, log } = await sigtermWhileRunPending(false);
+    expect(log).toMatch(/block close block:b1/);
+    expect(fs.existsSync(path.join(run.runDir, 'runner.json'))).toBe(false);
+    expect(fs.readdirSync(run.runDir).filter((f) => f.startsWith('rex-env-'))).toEqual([]);
+  }, 20000);
+
+  test('r2 M4a: SIGTERM while rex run fails late closes stray blocks carrying the worker label', async () => {
+    const { run, log } = await sigtermWhileRunPending(true);
+    expect(log).toMatch(/block close block:stray/);
+    expect(fs.existsSync(path.join(run.runDir, 'runner.json'))).toBe(false);
+  }, 20000);
+
+  test('r2 m1: usage text does not advertise --tui', () => {
+    const r = cli([]);
+    expect(r.status).toBe(2);
+    expect(r.stderr).not.toContain('--tui');
+  });
+});
+
+describe('rex-runner review-2 fixes (fake rex exec)', () => {
+  const lsCtx = (onLs) => ({
+    rex: async (a) => {
+      if (a[0] !== 'ls') return { code: 0, stdout: '', stderr: '' };
+      if (onLs) await onLs();
+      return { code: 0, stdout: JSON.stringify([{ session_id: 'session:s1', label: 'advisor' }]), stderr: '' };
+    },
+  });
+  const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
+  const lockPath = (tag) => path.join(tmp, `lock-${tag}-${++n}`);
+
+  test('r2 M1: ensemble whose 2nd runDir is missing sets err.spawned to 1', async () => {
+    const a = mkRun();
+    const b = mkRun();
+    fs.rmSync(b.runDir, { recursive: true });
+    const sids = [];
+    let err;
+    try {
+      await R().runLaunchFromMeta({
+        meta: { sessions: [a, b].map((r) => ({ sid: r.sid, launchScript: r.launchScript, promptFile: r.promptFile })) }, agent: 'coder', env: testEnv(), ctx: lsCtx(), lockDir: lockPath('m1'),
+        spawner: (cmd, args) => { sids.push(args[args.indexOf('--sid') + 1]); return { unref() {} }; },
+      });
+    } catch (e) { err = e; }
+    expect(sids).toEqual([a.sid]);
+    expect(err).toBeDefined();
+    expect(err.spawned).toBe(1);
+  });
+
+  test('r2 M1: no backend marker is left when the spawn itself fails', async () => {
+    const a = mkRun();
+    let err;
+    try {
+      await R().runLaunchFromMeta({
+        meta: { sid: a.sid, launchScript: a.launchScript, promptFile: a.promptFile }, agent: 'coder', env: testEnv(), ctx: lsCtx(), lockDir: lockPath('m1b'),
+        spawner: () => { throw new Error('spawn EAGAIN'); },
+      });
+    } catch (e) { err = e; }
+    expect(err.spawned).toBe(0);
+    expect(fs.existsSync(path.join(a.runDir, 'backend'))).toBe(false);
+  });
+
+  test('r2 M3: a Stop sentinel naming a missing transcript still closes the block, seals the outbox and clears the record', async () => {
+    const run = mkRun();
+    const fake = makeFake({
+      onRun: (f) => {
+        const sentinel = /CLAUDE_I_SENTINEL='([^']+)'/.exec(f.envText)[1];
+        setTimeout(() => {
+          fs.writeFileSync(sentinel + '.json', JSON.stringify({ transcript_path: path.join(run.runDir, 'no-such-transcript.jsonl') }));
+          fs.writeFileSync(sentinel, '');
+        }, 300);
+      },
+    });
+    await expect(runWith(run, fake).p).rejects.toThrow();
+    expect(fake.closedIds).toContain('block:b1');
+    expect(lastResult(run).body).toContain('reason=stop-hook-but-no-result');
+    expect(fs.existsSync(path.join(run.runDir, 'runner.json'))).toBe(false);
+  });
+
+  test('r2 M4b: hard timeout while rex run is pending reports timeout (not pane-died) and closes the late block', async () => {
+    const run = mkRun();
+    const fake = makeFake({ runDelayMs: 500 });
+    const { p } = runWith(run, fake, { timeoutMs: 150, launchWaitMs: 3000 });
+    await expect(p).rejects.toThrow(/timed out after/);
+    expect(fake.closedIds).toContain('block:b1');
+    expect(lastResult(run).body).toContain('reason=timeout');
+    expect(fs.existsSync(path.join(run.runDir, 'runner.json'))).toBe(false);
+  });
+
+  test('r2 M4b: hard timeout while rex run later fails closes stray blocks carrying the worker label', async () => {
+    const run = mkRun();
+    const fake = makeFake({ runDelayMs: 500, runFail: true, blocks: [{ block_id: 'block:stray', label: `coder-${run.sid}` }] });
+    const { p } = runWith(run, fake, { timeoutMs: 150, launchWaitMs: 3000 });
+    await expect(p).rejects.toThrow(/timed out after/);
+    expect(idx(fake, 'block', 'ls', '-s', 'session:s1', '--json')).toBeGreaterThan(-1);
+    expect(fake.closedIds).toEqual(['block:stray']);
+    expect(lastResult(run).body).toContain('reason=timeout');
+  });
+
+  test('r2 m2: a failing liveness probe logs "probe failed", never "Command failed"; terminal calls keep the prefix', async () => {
+    const logs = [];
+    const ctx = R().makeCtx({ rexBin: '/fake/rex', globalArgs: [], exec: async () => ({ code: 4, stdout: '', stderr: '' }), log: (l) => logs.push(l) });
+    expect(await R().blockState(ctx, 'block:b1')).toBe('unknown');
+    expect(logs).toEqual(['[rex-runner] probe failed: rex block call exit=4']);
+    await ctx.rex(['block', 'close', 'block:b1'], { autostart: false });
+    expect(logs[1]).toBe('Command failed: rex block close exit=4');
+  });
+
+  test('r2 m5: a live lock holder makes ensureSession time out and throw (never proceeds without the lock)', async () => {
+    const lockDir = lockPath('live');
+    fs.mkdirSync(lockDir);
+    fs.writeFileSync(path.join(lockDir, 'pid'), String(process.pid));
+    await expect(R().ensureSession(lsCtx(), { lockDir, cwd: tmp, lockTimeoutMs: 400 })).rejects.toThrow(/rex session lock busy/);
+    expect(fs.readFileSync(path.join(lockDir, 'pid'), 'utf8')).toBe(String(process.pid));
+  });
+
+  test('r2 m5: a lock whose pid is dead is broken by rename and acquired, then released', async () => {
+    const lockDir = lockPath('dead');
+    fs.mkdirSync(lockDir);
+    fs.writeFileSync(path.join(lockDir, 'pid'), String(spawnSync(process.execPath, ['-e', '0']).pid));
+    expect(await R().ensureSession(lsCtx(), { lockDir, cwd: tmp, lockTimeoutMs: 3000 })).toBe('session:s1');
+    expect(fs.existsSync(lockDir)).toBe(false);
+    expect(fs.readdirSync(tmp).filter((f) => f.startsWith(`${path.basename(lockDir)}.stale.`))).toEqual([]);
+  });
+
+  test('r2 m5: a pid-less lock older than 30s is stale', async () => {
+    const lockDir = lockPath('old');
+    fs.mkdirSync(lockDir);
+    const past = new Date(Date.now() - 40000);
+    fs.utimesSync(lockDir, past, past);
+    expect(await R().ensureSession(lsCtx(), { lockDir, cwd: tmp, lockTimeoutMs: 3000 })).toBe('session:s1');
+  });
+
+  test('r2 m5: two concurrent acquirers run one at a time', async () => {
+    const lockDir = lockPath('conc');
+    let active = 0;
+    let max = 0;
+    const ctx = lsCtx(async () => { active += 1; max = Math.max(max, active); await sleepMs(80); active -= 1; });
+    const ids = await Promise.all([R().ensureSession(ctx, { lockDir, cwd: tmp }), R().ensureSession(ctx, { lockDir, cwd: tmp })]);
+    expect(ids).toEqual(['session:s1', 'session:s1']);
+    expect(max).toBe(1);
+    expect(fs.existsSync(lockDir)).toBe(false);
+  });
+
+  test('r2 m6: cleanup racing captureThenClose appends the scrollback to claude.log once', async () => {
+    const run = mkRun();
+    let racer = null;
+    let raced = false;
+    let ctx2;
+    const fake = makeFake({ state: 'exited', onCapture: () => { if (!raced) { raced = true; racer = R().captureThenClose(ctx2, 'block:b1', run.runDir); } } });
+    ctx2 = R().makeCtx({ rexBin: '/fake/rex', globalArgs: [], exec: fake.exec });
+    await expect(runWith(run, fake).p).rejects.toThrow(/pane-died/);
+    await racer;
+    expect(fs.readFileSync(run.logFile, 'utf8').split('SCREEN-TEXT').length - 1).toBe(1);
+    expect(fake.closedIds).toContain('block:b1');
+  });
+
+  test('r2 m10: the --run child keeps REX_SERVER (rex reads it) but loses the claude-in-claude vars', async () => {
+    const a = mkRun();
+    let childEnv;
+    await R().runLaunchFromMeta({
+      meta: { sid: a.sid, launchScript: a.launchScript, promptFile: a.promptFile }, agent: 'coder', env: { ...testEnv(), REX_SERVER: '/iso/s.sock' }, ctx: lsCtx(), lockDir: lockPath('m10'),
+      spawner: (cmd, args, opts) => { childEnv = opts.env; return { unref() {} }; },
+    });
+    expect(childEnv.REX_SERVER).toBe('/iso/s.sock');
+    expect(childEnv.CLAUDECODE).toBeUndefined();
+    expect(childEnv.TMUX).toBeUndefined();
+  });
+});
+
+describe('rex-runner MULTIPLEX tiling (fake rex exec)', () => {
+  const wk = (n, win, label) => ({ block_id: `block:${n}`, window_id: win, label: label || `coder-1796990${String(n).padStart(3, '0')}-a1b2c${n % 10}` });
+  const mux = { ...testEnv(), ADVISOR_TMUX_MULTIPLEX: '1' };
+  const go = async (fake, env) => { const run = mkRun(); const { p } = runWith(run, fake, { env, timeoutMs: 400 }); await p.catch(() => {}); return fake.runArgvs; };
+
+  test('mx1: MULTIPLEX unset -> plain run, no --split and no block ls', async () => {
+    const fake = makeFake({ blocks: [wk(1, 'window:w1')] });
+    const runs = await go(fake, testEnv());
+    expect(runs[0]).not.toContain('--split');
+    expect(idx(fake, 'block', 'ls')).toBe(-1);
+  });
+
+  test('mx2: MULTIPLEX=1 with one live worker block -> --split right, -b that block, ratio 50', async () => {
+    const fake = makeFake({ blocks: [{ block_id: 'block:sh', window_id: 'window:w0', label: 'shell' }, wk(1, 'window:w1')] });
+    const runs = await go(fake, mux);
+    const a = runs[0];
+    expect(a.slice(a.indexOf('--split'), a.indexOf('--split') + 2)).toEqual(['--split', 'right']);
+    expect(a.slice(a.indexOf('-b'), a.indexOf('-b') + 2)).toEqual(['-b', 'block:1']);
+    expect(a.slice(a.indexOf('--ratio'), a.indexOf('--ratio') + 2)).toEqual(['--ratio', '50']);
+    expect(a.indexOf('-b')).toBeLessThan(a.indexOf('--'));
+  });
+
+  test('mx3: two workers in the window -> --split below the newest', async () => {
+    const fake = makeFake({ blocks: [wk(1, 'window:w1'), wk(2, 'window:w1')] });
+    const a = (await go(fake, mux))[0];
+    expect(a[a.indexOf('--split') + 1]).toBe('below');
+    expect(a[a.indexOf('-b') + 1]).toBe('block:2');
+  });
+
+  test('mx4: dead anchor, sched-* and unlabelled blocks are never anchors -> plain run', async () => {
+    const fake = makeFake({
+      states: { 'block:1': 'exited' },
+      blocks: [wk(1, 'window:w1'), wk(2, 'window:w2', 'sched-nightly-1796990-a1b2c3'), { block_id: 'block:3', window_id: 'window:w3', label: 'shell' }, { block_id: 'block:4', window_id: 'window:w4', label: '' }],
+    });
+    const runs = await go(fake, mux);
+    expect(runs[0]).not.toContain('--split');
+  });
+
+  test('mx5: skips a dead newest block and anchors the next live one', async () => {
+    const fake = makeFake({ states: { 'block:2': 'gone' }, blocks: [wk(1, 'window:w1'), wk(2, 'window:w2')] });
+    const a = (await go(fake, mux))[0];
+    expect(a[a.indexOf('-b') + 1]).toBe('block:1');
+  });
+
+  test('mx6: a window already holding 4 worker blocks -> new window (no --split)', async () => {
+    const fake = makeFake({ blocks: [1, 2, 3, 4].map((n) => wk(n, 'window:w1')) });
+    expect((await go(fake, mux))[0]).not.toContain('--split');
+  });
+
+  test('mx7: full window is skipped for a window with room', async () => {
+    const fake = makeFake({ blocks: [wk(5, 'window:w2'), ...[1, 2, 3, 4].map((n) => wk(n, 'window:w1'))].reverse() });
+    const a = (await go(fake, mux))[0];
+    expect(a[a.indexOf('-b') + 1]).toBe('block:5');
+  });
+
+  test('mx8: anchor vanished (exit 3) -> retried once as a plain run', async () => {
+    const fake = makeFake({ blocks: [wk(1, 'window:w1')] });
+    const orig = fake.exec;
+    fake.exec = (bin, argv) => (argv.includes('--split') ? (fake.runArgvs.push(argv), Promise.resolve({ code: 3, stdout: '', stderr: 'block target not found' })) : orig(bin, argv));
+    const runs = await go(fake, mux);
+    expect(runs.length).toBe(2);
+    expect(runs[0]).toContain('--split');
+    expect(runs[1]).not.toContain('--split');
+    expect(fake.closedIds).toContain('block:b1');
+  });
+
+  test('mx9: anchor pick and run happen under the session lock', async () => {
+    const run = mkRun();
+    const lockDir = path.join(tmp, `lock-${run.sid}`);
+    const fake = makeFake({ blocks: [wk(1, 'window:w1')] });
+    const orig = fake.exec;
+    let heldAtLs = null; let heldAtRun = null;
+    fake.exec = (bin, argv) => {
+      let a = argv[0] === '--autostart=false' ? argv.slice(1) : argv;
+      if (a[0] === '--timeout') a = a.slice(2);
+      if (a[0] === 'block' && a[1] === 'ls') heldAtLs = fs.existsSync(lockDir);
+      if (a[0] === 'run') heldAtRun = fs.existsSync(lockDir);
+      return orig(bin, argv);
+    };
+    const { p } = runWith(run, fake, { env: mux, timeoutMs: 400, lockDir });
+    await p.catch(() => {});
+    expect(heldAtLs).toBe(true);
+    expect(heldAtRun).toBe(true);
+    expect(fs.existsSync(lockDir)).toBe(false);
+  });
 });
 
 describe.skipIf(!fs.existsSync(REX_APP_BIN))('rex-runner LIVE (isolated rex server)', () => {
@@ -380,6 +694,221 @@ describe.skipIf(!fs.existsSync(REX_APP_BIN))('rex-runner LIVE (isolated rex serv
     expect(fs.readdirSync(run.runDir).filter((f) => f.startsWith('rex-env-'))).toEqual([]);
     expect(logs.join('\n')).not.toContain('env file not consumed');
   }, 60000);
+
+  test('MULTIPLEX=1: two worker blocks land in one window (live split)', async () => {
+    const sids = ['1796990001-a1b2c3', '1796990002-d4e5f6'];
+    const runs = sids.map(() => mkRun());
+    const exec = (bin, argv) => new Promise((resolve) => {
+      execFile(bin, argv, { encoding: 'utf8' }, (err, stdout, stderr) => resolve({ code: err ? (typeof err.code === 'number' ? err.code : 1) : 0, stdout, stderr }));
+    });
+    const env = { ...process.env, ADVISOR_TMUX_MULTIPLEX: '1' };
+    for (const k of STRIP) delete env[k];
+    const ps = [];
+    const recs = [];
+    for (let i = 0; i < 2; i++) {
+      const run = runs[i];
+      fs.writeFileSync(run.launchScript, `#!/bin/bash\nsleep 6\necho '{"type":"result","body":"mx-ok","from":"worker"}' >> "$(dirname "$0")/channel/outbox.jsonl"\n`, { mode: 0o755 });
+      ps.push(R().spawnHeadlessRex({
+        sid: sids[i], agent: 'coder', launchScript: run.launchScript, promptFile: run.promptFile, logFile: run.logFile,
+        timeoutMs: 40000, env, rexBin: REX_APP_BIN, globalArgs: gargs(), exec, lockDir: path.join(dir, 'lock-mx'), cwd: tmp, log: () => {},
+      }));
+      let rec = null;
+      for (let j = 0; j < 100 && !rec; j++) {
+        try { rec = JSON.parse(fs.readFileSync(path.join(run.runDir, 'runner.json'), 'utf8')); } catch (_) { await new Promise((r) => setTimeout(r, 100)); }
+      }
+      recs.push(rec);
+    }
+    const ls = JSON.parse(rexSync(['block', 'ls', '-s', 'advisor', '--json']).stdout);
+    const win = (id) => ls.blocks.find((b) => b.block_id === id).window_id;
+    expect(win(recs[0].block_id)).toBe(win(recs[1].block_id));
+    expect(recs[1].window_id).toBe(recs[0].window_id);
+    expect(await Promise.all(ps)).toEqual(['mx-ok', 'mx-ok']);
+  }, 60000);
+});
+
+describe('rex-runner review-3 fixes (fake rex exec)', () => {
+  const lsCtx = (onLs) => ({
+    rex: async (a) => {
+      if (a[0] !== 'ls') return { code: 0, stdout: '', stderr: '' };
+      if (onLs) await onLs();
+      return { code: 0, stdout: JSON.stringify([{ session_id: 'session:s1', label: 'advisor' }]), stderr: '' };
+    },
+  });
+  const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
+  const lockPath = (tag) => path.join(tmp, `lock3-${tag}-${++n}`);
+  const mux = { ...testEnv(), ADVISOR_TMUX_MULTIPLEX: '1' };
+  const wk = (k, win, label) => ({ block_id: `block:${k}`, window_id: win, label: label || `coder-1796990${String(k).padStart(3, '0')}-a1b2c${k % 10}` });
+  const deadPid = () => spawnSync(process.execPath, ['-e', '0']).pid;
+
+  test('r3 M1: a breaker that lost the race never steals the live lock another breaker just took', async () => {
+    const lockDir = lockPath('steal');
+    fs.mkdirSync(lockDir);
+    fs.writeFileSync(path.join(lockDir, 'pid'), String(deadPid()));
+    const events = [];
+    const real = { renameSync: fs.renameSync, mkdirSync: fs.mkdirSync };
+    let fired = false;
+    const competitorBreaksAndAcquires = () => { // another process: breaks the dead lock and takes a fresh one with a live pid
+      if (fired) return;
+      fired = true;
+      real.renameSync(lockDir, `${lockDir}.sim`);
+      fs.rmSync(`${lockDir}.sim`, { recursive: true, force: true });
+      real.mkdirSync(lockDir);
+      fs.writeFileSync(path.join(lockDir, 'pid'), String(process.ppid));
+      events.push('A-acquire');
+      setTimeout(() => { fs.rmSync(lockDir, { recursive: true, force: true }); events.push('A-release'); }, 250);
+    };
+    fs.renameSync = (src, dst) => { if (src === lockDir && !fs.existsSync(`${lockDir}.break`)) competitorBreaksAndAcquires(); return real.renameSync(src, dst); };
+    fs.mkdirSync = (p, ...rest) => { if (p === `${lockDir}.break`) competitorBreaksAndAcquires(); return real.mkdirSync(p, ...rest); };
+    try {
+      await R().ensureSession(lsCtx(() => events.push('B-run')), { lockDir, cwd: tmp, lockTimeoutMs: 5000 });
+    } finally { fs.renameSync = real.renameSync; fs.mkdirSync = real.mkdirSync; }
+    expect(events).toEqual(['A-acquire', 'A-release', 'B-run']);
+    expect(fs.existsSync(lockDir)).toBe(false);
+    expect(fs.existsSync(`${lockDir}.break`)).toBe(false);
+  });
+
+  test('r3 m12: the default lock dir is stable under HOME/.advisor, not TMPDIR', async () => {
+    const savedLock = process.env.ADVISOR_REX_LOCK_DIR;
+    delete process.env.ADVISOR_REX_LOCK_DIR;
+    const want = path.join(process.env.HOME, '.advisor', 'advisor-rex-lock');
+    let held = null;
+    try { await R().ensureSession(lsCtx(() => { held = fs.existsSync(want); }), { cwd: tmp }); } finally { if (savedLock !== undefined) process.env.ADVISOR_REX_LOCK_DIR = savedLock; }
+    expect(held).toBe(true);
+    expect(fs.existsSync(want)).toBe(false);
+  });
+
+  test('r3 M2a: runLaunchFromMeta hands the parent session id to every --run child via --session-id', async () => {
+    const a = mkRun();
+    const b = mkRun();
+    const spawned = [];
+    await R().runLaunchFromMeta({
+      meta: { sessions: [a, b].map((r) => ({ sid: r.sid, launchScript: r.launchScript, promptFile: r.promptFile })) }, agent: 'coder', env: testEnv(), ctx: lsCtx(), lockDir: lockPath('sid'),
+      spawner: (cmd, args) => { spawned.push(args); return { unref() {} }; },
+    });
+    expect(spawned.map((args) => args[args.indexOf('--session-id') + 1])).toEqual(['session:s1', 'session:s1']);
+  });
+
+  test('r3 M2a: a child given a session id never calls ls or new', async () => {
+    const run = mkRun();
+    const fake = makeFake();
+    const { p } = runWith(run, fake, { timeoutMs: 400, sessionId: 'session:given' });
+    await p.catch(() => {});
+    expect(idx(fake, 'ls')).toBe(-1);
+    expect(idx(fake, 'new')).toBe(-1);
+    expect(fake.runArgv.slice(fake.runArgv.indexOf('-s'), fake.runArgv.indexOf('-s') + 2)).toEqual(['-s', 'session:given']);
+  });
+
+  test('r3 M2b: lock held by a live pid -> MULTIPLEX worker still starts a block (unanchored) and never ends reason=unexpected', async () => {
+    const run = mkRun();
+    const lockDir = lockPath('busy');
+    fs.mkdirSync(lockDir);
+    fs.writeFileSync(path.join(lockDir, 'pid'), String(process.ppid));
+    const fake = makeFake({ blocks: [wk(1, 'window:w1')] });
+    const { p, logs } = runWith(run, fake, { env: mux, timeoutMs: 1500, lockDir, sessionId: 'session:s1', placeLockMs: 200 });
+    await p.catch(() => {});
+    expect(fake.runArgvs.length).toBe(1);
+    expect(fake.runArgvs[0]).not.toContain('--split');
+    expect(logs.join('\n')).not.toContain('reason=unexpected');
+    expect(lastResult(run).body).not.toContain('reason=unexpected');
+    expect(fs.readFileSync(path.join(lockDir, 'pid'), 'utf8')).toBe(String(process.ppid));
+    fs.rmSync(lockDir, { recursive: true, force: true });
+  });
+
+  test('r3 M2c: under the lock pickAnchor probes at most 2 candidates and bounds block ls and each probe with --timeout 2s', async () => {
+    const run = mkRun();
+    const ids = [1, 2, 3, 4];
+    const fake = makeFake({ states: Object.fromEntries(ids.map((k) => [`block:${k}`, 'exited'])), blocks: ids.map((k) => wk(k, `window:w${k}`)) });
+    const { p } = runWith(run, fake, { env: mux, timeoutMs: 400, sessionId: 'session:s1' });
+    await p.catch(() => {});
+    expect(fake.calls.filter((c) => c[0] === 'block' && c[1] === 'call' && c[3] !== 'block:b1').length).toBe(2);
+    expect(fake.timeouts.filter((t) => t.startsWith('block ls')).length).toBe(1);
+    expect(fake.timeouts.filter((t) => t.startsWith('block call'))).toEqual(['block call 2s', 'block call 2s'].map((t) => `${t.split(' ').slice(0, 2).join(' ')} ${t.split(' ')[2]}`).slice(0, 2));
+    expect(fake.timeouts.every((t) => t.endsWith('--timeout') === false && /\s2s$/.test(t))).toBe(true);
+    expect(fake.runArgvs[0]).not.toContain('--split');
+  });
+
+  test('r3 m4: a rex run that resolves after the launch wait closes its late block', async () => {
+    const run = mkRun();
+    const fake = makeFake({ runDelayMs: 500 });
+    const { p } = runWith(run, fake, { timeoutMs: 150, launchWaitMs: 100 });
+    await expect(p).rejects.toThrow(/timed out after/);
+    await sleepMs(900);
+    expect(fake.closedIds).toContain('block:b1');
+    expect(fs.existsSync(path.join(run.runDir, 'runner.json'))).toBe(false);
+  });
+
+  test('r3 m6: the capture loser waits for the winner, so scrollback is appended exactly once and not lost', async () => {
+    const run = mkRun();
+    let closed = false;
+    const exec = async (bin, argv) => {
+      const a = argv[0] === '--autostart=false' ? argv.slice(1) : argv;
+      if (a[0] === 'capture') { await sleepMs(250); return closed ? { code: 3, stdout: '', stderr: 'gone' } : { code: 0, stdout: 'SCREEN-TEXT\n', stderr: '' }; }
+      if (a[0] === 'block' && a[1] === 'close') { closed = true; return { code: 0, stdout: '', stderr: '' }; }
+      return { code: 0, stdout: '', stderr: '' };
+    };
+    const ctx = R().makeCtx({ rexBin: '/fake/rex', globalArgs: [], exec });
+    const winner = R().captureThenClose(ctx, 'block:b1', run.runDir, run.logFile);
+    await sleepMs(50);
+    const loser = R().captureThenClose(ctx, 'block:b1', run.runDir, run.logFile);
+    await Promise.all([winner, loser]);
+    expect(fs.readFileSync(run.logFile, 'utf8').split('SCREEN-TEXT').length - 1).toBe(1);
+    expect(closed).toBe(true);
+  });
+
+  test('r3 m8: runner.json rex_server records an inherited non-empty REX_SERVER when ADVISOR_REX_SERVER is unset', async () => {
+    const run = mkRun();
+    const fake = makeFake();
+    const { p } = runWith(run, fake, { env: { ...testEnv(), REX_SERVER: '/iso/inherited.sock' }, timeoutMs: 1200 });
+    let rec = null;
+    for (let i = 0; i < 100 && !rec; i++) {
+      try { rec = JSON.parse(fs.readFileSync(path.join(run.runDir, 'runner.json'), 'utf8')); } catch (_) { await sleepMs(20); }
+    }
+    await p.catch(() => {});
+    expect(rec.rex_server).toBe('/iso/inherited.sock');
+  });
+
+  test('r3 m11: a custom-sid worker label counts as a tile (full window -> new window), sched-* and shell do not', async () => {
+    const run = mkRun();
+    const fake = makeFake({ blocks: [wk(1, 'window:w1'), wk(2, 'window:w1'), wk(3, 'window:w1', 'coder-rex-test'), wk(4, 'window:w1', 'sched-nightly-1796990-a1b2c3'), { block_id: 'block:5', window_id: 'window:w1', label: 'shell' }] });
+    const { p } = runWith(run, fake, { env: mux, timeoutMs: 400, sessionId: 'session:s1' });
+    await p.catch(() => {});
+    expect(fake.runArgvs[0]).toContain('--split');
+    const fullFake = makeFake({ blocks: [wk(1, 'window:w1'), wk(2, 'window:w1'), wk(3, 'window:w1', 'coder-rex-test'), wk(6, 'window:w1', 'coder-another-custom')] });
+    const run2 = mkRun();
+    const { p: p2 } = runWith(run2, fullFake, { env: mux, timeoutMs: 400, sessionId: 'session:s1' });
+    await p2.catch(() => {});
+    expect(fullFake.runArgvs[0]).not.toContain('--split');
+  });
+});
+
+describe('rex-runner SIGTERM during cleanup (stub rex)', () => {
+  test('r3 m7: SIGTERM while cleanup is capturing waits for the seal, so the outbox gets its synthetic result', async () => {
+    const run = mkRun();
+    const stub = path.join(tmp, `stub-rex-m7-${++n}`);
+    const stubLog = path.join(tmp, `stub-log-m7-${n}`);
+    fs.writeFileSync(stubLog, '');
+    fs.writeFileSync(stub, [
+      '#!/bin/bash', 'echo "$*" >> "$STUB_LOG"',
+      'a=("$@"); [ "${a[0]}" = "--autostart=false" ] && a=("${a[@]:1}")',
+      'case "${a[0]}" in',
+      '  ls) echo "[]";; new) echo \'{"session_id":"session:s1"}\';;',
+      '  run) echo \'{"window_id":"window:w1","block_ids":["block:b1"]}\';;',
+      '  capture) sleep 1.5; echo SCREEN;;',
+      '  block) case "${a[1]}" in close) exit 0;; ls) echo \'{"blocks":[]}\';; *) echo \'{"last_exit":null}\';; esac;;',
+      'esac', '',
+    ].join('\n'), { mode: 0o755 });
+    const child = spawn(process.execPath, [path.join(import.meta.dir, '..', 'lib', 'rex-runner.js'), '--run', '--sid', run.sid, '--agent', 'coder',
+      '--launch-script', run.launchScript, '--prompt-file', run.promptFile, '--timeout-ms', '1500'], {
+      stdio: 'ignore', env: { PATH: process.env.PATH, HOME: process.env.HOME, ADVISOR_RUNS_ROOT: path.join(tmp, 'runs'), ADVISOR_REX_BIN: stub, STUB_LOG: stubLog, TMPDIR: tmp },
+    });
+    const exited = new Promise((r) => child.on('exit', r));
+    for (let i = 0; i < 300 && !/capture -b/.test(fs.readFileSync(stubLog, 'utf8')); i++) await new Promise((r) => setTimeout(r, 50));
+    expect(/capture -b/.test(fs.readFileSync(stubLog, 'utf8'))).toBe(true);
+    child.kill('SIGTERM');
+    await exited;
+    expect(lastResult(run).body).toContain('reason=timeout');
+    expect(fs.existsSync(path.join(run.runDir, 'runner.json'))).toBe(false);
+  }, 30000);
 });
 
 test('rex CLI calls never carry claude-in-claude vars (an autostarted server would pass them to every block)', () => {

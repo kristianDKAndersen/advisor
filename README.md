@@ -316,7 +316,9 @@ Pass the previous `outputDir` in the task so the new worker can read and update 
 
 ## Watching workers live (tmux multiplexing)
 
-Set `ADVISOR_TMUX_MULTIPLEX=1` (e.g. add `export ADVISOR_TMUX_MULTIPLEX=1` to `~/.zshrc`) to enable the hybrid single-session model. When unset (default), each worker runs in an isolated detached tmux session named `advisor-<sid>`.
+This section describes the tmux backend (`ADVISOR_BACKEND=tmux`, or no Rex binary found). With Rex, see "Worker backend" below: `ADVISOR_TMUX_MULTIPLEX=1` tiles Rex blocks there instead of tmux panes, and `--ensemble N` gets one Rex window per member unless multiplexing is on.
+
+Set `ADVISOR_TMUX_MULTIPLEX=1` (e.g. add `export ADVISOR_TMUX_MULTIPLEX=1` to `~/.zshrc`) to enable the hybrid single-session model. When unset, the tmux backend runs each worker in an isolated detached tmux session named `advisor-<sid>`.
 
 When enabled, all workers share one tmux session named `advisor`. Three layouts:
 
@@ -344,17 +346,19 @@ Moved from claude.md on 2026-10-27 to keep the doctrine under its size budget; `
 
 Workers run in Rex when a Rex binary is found. tmux is the fallback. Selection order (`resolveBackend` in `lib/worker-backend.js`):
 1. herdr, when `ADVISOR_HERDR=1` and `HERDR_ENV=1` are both set.
-2. `ADVISOR_BACKEND=rex`, `tmux` or `herdr`. `herdr` counts only inside herdr (step 1); outside it, the run uses tmux. An explicit `rex` is used even when no Rex binary resolves.
+2. `ADVISOR_BACKEND=rex`, `tmux` or `herdr`. `herdr` counts only inside herdr (step 1); outside it, the run uses tmux. An explicit `rex` is selected even when no Rex binary resolves, and the launch then falls back to tmux: `bin/summon` does so when the rex runner exits 3, or exits otherwise before any sid's `backend` marker says `rex`, and `bin/advisor-schedule` when the binary is missing or `ADVISOR_REX_BIN` is not an absolute path.
 3. `rex` when a Rex binary resolves, otherwise `tmux`.
 
-Set `ADVISOR_BACKEND=tmux` (or the legacy `ADVISOR_TMUX=1`) to force the tmux fallback. `ADVISOR_TMUX_MULTIPLEX` only shapes the tmux layout and does not select the backend.
+Set `ADVISOR_BACKEND=tmux` (or the legacy `ADVISOR_TMUX=1`) to force the tmux fallback. `ADVISOR_TMUX_MULTIPLEX` only shapes the layout (tmux panes, or tiled Rex blocks) and does not select the backend.
 
 - `ADVISOR_REX_BIN`: path to the rex binary, checked first. Then `$REX_BIN_DIR/rex`, then the Rex Beta app bundle (`/Applications/Rex Beta.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex`). Each candidate must be an absolute path that exists. PATH is never searched, because a Homebrew `rex` is an unrelated tool.
 - `ADVISOR_REX_SERVER`: socket of the Rex server, as an absolute path or `unix:///abs` URL. When set, the advisor passes `--autostart=false -S <value>`, so rex does not start that server. When unset, rex uses the default server and autostart.
 
-Watch workers in the Rex app: session `advisor`, one window per worker, labelled `<agent>-<sid>`.
+Watch workers in the Rex app: session `advisor`, blocks labelled `<agent>-<sid>`. Without `ADVISOR_TMUX_MULTIPLEX`, each worker gets its own window. With `ADVISOR_TMUX_MULTIPLEX=1`, each new worker is split beside the newest live worker block (alternating right and below, half the space each), up to 4 workers per window; when no live worker has room, it opens a new window. Rex has no even-tile layout, so the third and fourth tiles are nested halves, not equal quarters.
 
-`--tui` and `ADVISOR_DEFAULT_TUI=1` run in Rex too when `ADVISOR_TMUX_MULTIPLEX=1` (the tiled view is supervised like headless). Without multiplexing, `--tui` keeps the interactive Terminal tab path, which has no runner. If the rex runner fails before spawning any worker (exit 3), summon falls back to tmux.
+`--tui` and `ADVISOR_DEFAULT_TUI=1` run in Rex too when `ADVISOR_TMUX_MULTIPLEX=1`, as supervised Rex blocks tiled in the Rex app (see above) instead of the tmux `tui` window; you can type into them there, and the runner closes each block at the first Stop-hook sentinel and at the hard timeout, as for headless. Without multiplexing, `--tui` keeps the interactive Terminal tab path, which has no runner. If the rex runner fails before spawning any worker (exit 3), summon falls back to tmux; exit 3 also covers the summon parent not taking the advisor session lock within 15s. Under MULTIPLEX, a worker's placement waits at most 3s for that lock, then opens its own window. `bin/advisor-schedule` refuses (exit 1) when the lock stays busy for 15s. The lock dir is `$ADVISOR_REX_LOCK_DIR`, else `$HOME/.advisor/advisor-rex-lock`. A failure after some workers have spawned exits 1 with no fallback, so no worker runs twice.
+
+`bin/advisor-schedule` under rex runs its loop in a keep-open block labelled `sched-<sid>` in the advisor session. A second schedule for the same sid is refused (exit 1) unless `--replace`, which closes the old block; if the existing-loop check cannot run, it refuses too. An exited loop block is closed by the next schedule call for that sid, and a `--once` block closes itself after a successful run. To stop a running loop, close its block with `"<rex bin>" block close <block id>`, or use `--replace` to swap it for a new one.
 
 A run keeps the backend it started with: teardown reads the `runs/<sid>/backend` marker first, so changing `ADVISOR_BACKEND` later does not strand running workers. The worker environment is written to a 0600 file in the run dir, never into argv.
 

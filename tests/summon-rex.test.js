@@ -25,7 +25,9 @@ for (const name of ['tmux', 'osascript', 'curl', 'open']) {
 }
 const STUB_RUNNER = path.join(TMP, 'stub-rex-runner.js');
 fs.writeFileSync(STUB_RUNNER, `const fs=require('fs');
-fs.appendFileSync(${JSON.stringify(RUNNER_LOG)}, JSON.stringify({argv:process.argv.slice(2),stdin:fs.readFileSync(0,'utf8')})+'\\n');
+const input=fs.readFileSync(0,'utf8');
+fs.appendFileSync(${JSON.stringify(RUNNER_LOG)}, JSON.stringify({argv:process.argv.slice(2),stdin:input})+'\\n');
+if (process.env.STUB_RUNNER_MARK) { const p=require('path'); const m=JSON.parse(input); const dir=p.dirname((m.sessions?m.sessions[0]:m).launchScript); fs.mkdirSync(dir,{recursive:true}); fs.writeFileSync(p.join(dir,'backend'),'rex\\n'); }
 if (process.env.STUB_RUNNER_EXIT) { process.stderr.write('stub runner boom\\n'); process.exit(Number(process.env.STUB_RUNNER_EXIT)); }
 `);
 
@@ -35,7 +37,7 @@ function run(extraArgs, envOver = {}) {
   const sid = `test-rex-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   const env = { ...process.env, PATH: `${BIN}:${process.env.PATH}`, ADVISOR_RUNS_ROOT: RUNS, HOME: HOME_TMP,
     ADVISOR_REX_RUNNER: STUB_RUNNER, ADVISOR_TMUX_MULTIPLEX: '', ADVISOR_DEFAULT_TUI: '' };
-  for (const k of ['ADVISOR_HERDR', 'HERDR_ENV', 'HERDR_SOCKET_PATH', 'HERDR_PANE_ID', 'HERDR_WORKSPACE_ID', 'HERDR_TAB_ID', 'STUB_RUNNER_EXIT', 'ADVISOR_NO_TIMELINE']) delete env[k];
+  for (const k of ['ADVISOR_HERDR', 'HERDR_ENV', 'HERDR_SOCKET_PATH', 'HERDR_PANE_ID', 'HERDR_WORKSPACE_ID', 'HERDR_TAB_ID', 'STUB_RUNNER_EXIT', 'STUB_RUNNER_MARK', 'ADVISOR_NO_TIMELINE']) delete env[k];
   Object.assign(env, envOver);
   const r = spawnSync('bash', [SUMMON, '--agent', 'researcher', '--task', 'rex dispatch test - ignore', '--goal', 'test', '--sid', sid, ...extraArgs], { encoding: 'utf8', env, timeout: 60000 });
   const calls = fs.existsSync(CALLS) ? fs.readFileSync(CALLS, 'utf8').trim().split('\n').filter(Boolean) : [];
@@ -67,11 +69,20 @@ test('R3: ensemble META reaches the runner with every session', () => {
 });
 
 test('R4b: runner exit 1 (workers already spawned) does not fall back to tmux', () => {
-  const { r, runner, sid } = run(['--no-timeline'], { ...REX, STUB_RUNNER_EXIT: '1' });
+  const { r, runner, sid } = run(['--no-timeline'], { ...REX, STUB_RUNNER_EXIT: '1', STUB_RUNNER_MARK: '1' });
   expect(runner.length).toBe(1);
   expect(r.stderr).toContain(`[summon] rex launch failed after spawning workers for sid=${sid} (exit 1)`);
   expect(r.stderr).not.toContain('falling back to tmux');
   expect(r.status).toBe(1);
+});
+
+test('R4c (m10): runner exit 1 with no backend marker (died before spawning) falls back to tmux', () => {
+  const { r, runner } = run(['--no-timeline'], { ...REX, STUB_RUNNER_EXIT: '1' });
+  expect(runner.length).toBe(1);
+  expect(r.stderr).toContain('[summon] rex launch failed (exit 1), nothing spawned; falling back to tmux');
+  expect(r.stderr).not.toContain('after spawning workers');
+  expect(r.status).toBe(0);
+  expect(r.stdout).toContain('"launchScript"');
 });
 
 test('R4 (M1): runner exit 3 (nothing spawned) falls back to tmux: message on stderr, exit 0, META on stdout', () => {
