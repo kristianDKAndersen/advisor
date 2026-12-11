@@ -153,6 +153,40 @@ if [[ "${ADVISOR_HERDR:-}" == "1" && "${HERDR_ENV:-}" == "1" ]]; then
   exit 0
 fi
 
+# rex backend: same runner contract as herdr. A failing probe (missing CLI, node error) means tmux.
+# Only the unsupervised interactive --tui (Terminal tab, no multiplex) stays off rex; tiled TUI is supervised like headless.
+BACKEND=$(node "$ROOT/lib/worker-backend.js" --print-backend 2>/dev/null || true)
+if [[ "$BACKEND" == "rex" && ( -z "$TUI" || "${ADVISOR_TMUX_MULTIPLEX:-}" == "1" ) ]]; then
+  TIMELINE_PORT="${ADVISOR_TIMELINE_PORT:-7878}"
+  if [[ -z "$NO_TIMELINE" ]]; then
+    if ! curl -sf --connect-timeout 1 "http://127.0.0.1:$TIMELINE_PORT/health" >/dev/null 2>&1; then
+      mkdir -p "$HOME/.advisor"
+      nohup node "$ROOT/bin/advisor-timeline" --port "$TIMELINE_PORT" >>"$HOME/.advisor/timeline.log" 2>&1 &
+      disown
+    fi
+    TIMELINE_URL="http://127.0.0.1:$TIMELINE_PORT/session/$SID"
+    echo "$TIMELINE_URL"
+    if [[ "$(uname)" == "Darwin" ]]; then
+      open "$TIMELINE_URL" 2>/dev/null || true
+    else
+      xdg-open "$TIMELINE_URL" 2>/dev/null || true
+    fi
+  fi
+  REX_RC=0
+  printf '%s' "$META" | node "${ADVISOR_REX_RUNNER:-$ROOT/lib/rex-runner.js}" --launch-from-meta --agent "$AGENT" --timeout-ms $((TIMEOUT_SEC * 1000)) || REX_RC=$?
+  if [[ "$REX_RC" == "0" ]]; then
+    echo "$META"
+    exit 0
+  fi
+  # Only exit 3 (nothing spawned) may fall back; otherwise some workers already run in rex.
+  if [[ "$REX_RC" != "3" ]]; then
+    echo "[summon] rex launch failed after spawning workers for sid=$SID (exit $REX_RC)" >&2
+    exit 1
+  fi
+  echo "[summon] rex launch failed for sid=$SID, falling back to tmux (set ADVISOR_BACKEND=tmux to skip rex)" >&2
+  NO_TIMELINE=1
+fi
+
 if [[ -n "$TUI" ]]; then
   if [[ "${ADVISOR_TMUX_MULTIPLEX:-}" == "1" ]]; then
     # --tui tiled: all workers share one 'tui' window in the advisor session.

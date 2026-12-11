@@ -62,6 +62,25 @@ else
 fi
 echo ""
 
+# --- Worker backend (read-only) -----------------------------------------
+# Every rex call uses --autostart=false: this check never starts or stops a server.
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
+echo "## Worker backend"
+BACKEND=$(node "$ROOT/lib/worker-backend.js" --print-backend 2>/dev/null || true)
+echo "- resolved backend: ${BACKEND:-unknown}"
+REX_BIN=$(node "$ROOT/lib/worker-backend.js" --print-rex-bin 2>/dev/null || true)
+if [[ -n "$REX_BIN" ]]; then
+  REX_ARGS=(--autostart=false)
+  if [[ -n "${ADVISOR_REX_SERVER:-}" ]]; then REX_ARGS+=(-S "$ADVISOR_REX_SERVER"); fi
+  echo "- rex binary: $REX_BIN"
+  REX_RC=0
+  "$REX_BIN" "${REX_ARGS[@]}" server status >/dev/null 2>&1 || REX_RC=$?
+  echo "- rex server status exit: $REX_RC (0 ok, 4 server unreachable)"
+else
+  echo "- rex binary: not found"
+fi
+echo ""
+
 # --- Process state ------------------------------------------------------
 # SID is interpolated as a literal (grep -F, ps+grep pipeline) so a SID
 # containing regex metacharacters cannot corrupt the count.

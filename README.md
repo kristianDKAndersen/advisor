@@ -340,6 +340,24 @@ tmux attach -t advisor \; select-window -t tui
 
 Moved from claude.md on 2026-10-27 to keep the doctrine under its size budget; `ADVISOR_ECO=0` stays in claude.md.
 
+**Worker backend (`ADVISOR_BACKEND`, `ADVISOR_REX_BIN`, `ADVISOR_REX_SERVER`)**
+
+Workers run in Rex when a Rex binary is found. tmux is the fallback. Selection order (`resolveBackend` in `lib/worker-backend.js`):
+1. herdr, when `ADVISOR_HERDR=1` and `HERDR_ENV=1` are both set.
+2. `ADVISOR_BACKEND=rex`, `tmux` or `herdr`. `herdr` counts only inside herdr (step 1); outside it, the run uses tmux. An explicit `rex` is used even when no Rex binary resolves.
+3. `rex` when a Rex binary resolves, otherwise `tmux`.
+
+Set `ADVISOR_BACKEND=tmux` (or the legacy `ADVISOR_TMUX=1`) to force the tmux fallback. `ADVISOR_TMUX_MULTIPLEX` only shapes the tmux layout and does not select the backend.
+
+- `ADVISOR_REX_BIN`: path to the rex binary, checked first. Then `$REX_BIN_DIR/rex`, then the Rex Beta app bundle (`/Applications/Rex Beta.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex`). Each candidate must be an absolute path that exists. PATH is never searched, because a Homebrew `rex` is an unrelated tool.
+- `ADVISOR_REX_SERVER`: socket of the Rex server, as an absolute path or `unix:///abs` URL. When set, the advisor passes `--autostart=false -S <value>`, so rex does not start that server. When unset, rex uses the default server and autostart.
+
+Watch workers in the Rex app: session `advisor`, one window per worker, labelled `<agent>-<sid>`.
+
+`--tui` and `ADVISOR_DEFAULT_TUI=1` run in Rex too when `ADVISOR_TMUX_MULTIPLEX=1` (the tiled view is supervised like headless). Without multiplexing, `--tui` keeps the interactive Terminal tab path, which has no runner. If the rex runner fails before spawning any worker (exit 3), summon falls back to tmux.
+
+A run keeps the backend it started with: teardown reads the `runs/<sid>/backend` marker first, so changing `ADVISOR_BACKEND` later does not strand running workers. The worker environment is written to a 0600 file in the run dir, never into argv.
+
 **tmux multiplexing (`ADVISOR_TMUX_MULTIPLEX`)**
 
 With `ADVISOR_TMUX_MULTIPLEX=1`, all workers share one tmux session `advisor` (window `<agent>-<sid>`; ensemble/`tui` layouts in README) instead of one session per worker (`advisor-<sid>`). It changes no delegation logic or guardrail.

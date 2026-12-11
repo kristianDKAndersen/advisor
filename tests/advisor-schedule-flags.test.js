@@ -125,3 +125,41 @@ test('[N2] multi-word agent name is single-quoted in generated summon command', 
   expect(result.status).toBe(0);
   expect(result.stdout).toContain("--agent 'multi word agent'");
 });
+
+// Rex backend dry run: ADVISOR_BACKEND=rex prints the rex run line (label sched-<sid>) and never calls tmux.
+test('ADVISOR_BACKEND=rex dry run prints a rex run line with the sched-<sid> label and no tmux call', () => {
+  const stubDir = fs.mkdtempSync(path.join(os.tmpdir(), 'adv-sched-rexdry-'));
+  const tmuxLog = path.join(stubDir, 'tmux.log');
+  fs.writeFileSync(path.join(stubDir, 'tmux'), `#!/usr/bin/env bash\necho "$*" >> '${tmuxLog}'\nexit 1\n`, { mode: 0o755 });
+  fs.writeFileSync(path.join(stubDir, 'rex'), '#!/bin/sh\n', { mode: 0o755 });
+  const result = runDryRun(
+    ['--sid', 'rex-sid', '--interval', '30s', '--task', 'rex task'],
+    { ADVISOR_BACKEND: 'rex', ADVISOR_REX_BIN: path.join(stubDir, 'rex'), PATH: `${stubDir}:${process.env.PATH}` },
+  );
+  expect(result.status).toBe(0);
+  expect(result.stdout).toContain("--goal 'rex task'");
+  const rexLine = result.stdout.split('\n').find((l) => l.startsWith('rex:'));
+  expect(rexLine).toContain(path.join(stubDir, 'rex'));
+  expect(rexLine).toContain(' run ');
+  expect(rexLine).toContain('--label sched-rex-sid');
+  expect(rexLine).toContain('--keep-open');
+  expect(rexLine).toContain('--focus=false');
+  expect(fs.existsSync(tmuxLog)).toBe(false);
+});
+
+test('m7: rex backend with a missing REX_BIN path falls back to tmux (no rex: line)', () => {
+  const result = runDryRun(['--sid', 'm7-sid', '--interval', '30s', '--task', 't'],
+    { ADVISOR_BACKEND: 'rex', ADVISOR_REX_BIN: '/nonexistent/rex' });
+  expect(result.status).toBe(0);
+  expect(result.stdout).not.toContain('rex:');
+});
+
+test('m8: rex inner command exports ADVISOR_* variables of the caller', () => {
+  const stubDir = fs.mkdtempSync(path.join(os.tmpdir(), 'adv-sched-m8-'));
+  fs.writeFileSync(path.join(stubDir, 'rex'), '#!/bin/sh\n', { mode: 0o755 });
+  const result = runDryRun(['--sid', 'm8-sid', '--interval', '30s', '--task', 't'],
+    { ADVISOR_BACKEND: 'rex', ADVISOR_REX_BIN: path.join(stubDir, 'rex'), ADVISOR_M8_PROBE: 'a b' });
+  const rexLine = result.stdout.split('\n').find((l) => l.startsWith('rex:'));
+  expect(rexLine).toContain('ADVISOR_M8_PROBE');
+  expect(rexLine).toContain('ADVISOR_BACKEND');
+});

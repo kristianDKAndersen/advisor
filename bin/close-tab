@@ -32,6 +32,19 @@ if [[ -n "${HERDR_PANE_ID:-}" && -n "${ADVISOR_SID:-}" && -f "$_herdr_marker" &&
   exit 0
 fi
 
+# ── rex path: close only this worker's own block (runner checks REX_BLOCK vs runner.json) ──
+if [[ -n "${REX_BLOCK:-}" && -n "${ADVISOR_SID:-}" && -f "$_herdr_marker" && "$(cat "$_herdr_marker" 2>/dev/null)" == "rex" ]]; then
+  _parent_name=$(ps -o comm= -p $PPID 2>/dev/null | awk -F'/' '{print $NF}')
+  if [[ "$_parent_name" == "claude" || "$_parent_name" == "node" ]]; then
+    kill -TERM $PPID 2>/dev/null || true
+    sleep 0.5
+    kill -0 $PPID 2>/dev/null && kill -KILL $PPID 2>/dev/null || true
+  fi
+  node "${ADVISOR_REX_RUNNER:-$(dirname "${BASH_SOURCE[0]}")/../lib/rex-runner.js}" --close-self >/dev/null 2>&1 || true
+  _tab_trace rex-close-self -
+  exit 0
+fi
+
 # ── Headless tmux path ────────────────────────────────────────────────────────
 _is_tmux=0
 if [[ "${ADVISOR_TMUX:-}" == "1" ]]; then

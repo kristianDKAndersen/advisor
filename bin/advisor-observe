@@ -63,7 +63,7 @@ function isRunnerAlive(info) {
     try { tmuxExec('tmux', ['has-session', '-t', info.tmux_session]); return true; }
     catch (_) { return false; }
   }
-  if (info.backend === 'herdr') return true;
+  if (info.backend === 'herdr' || info.backend === 'rex') return true;
   if (info.pane_id) return paneAlive(tmuxExec, info.pane_id);
   return true;
 }
@@ -82,6 +82,19 @@ function probeHerdrPane(sid) {
           const st = JSON.parse(out || '{}').state;
           resolve(['alive', 'gone', 'no-record'].includes(st) ? st : 'unknown');
         } catch (_) { resolve('unknown'); }
+      });
+  });
+}
+
+// Async out-of-process block probe for rex workers. Resolves alive|exited|gone|unknown;
+// any failure or odd output is 'unknown', never 'dead'. ADVISOR_REX_RUNNER is a test seam.
+function probeRexBlock(sid) {
+  const runner = process.env.ADVISOR_REX_RUNNER || path.join(__dirname, '..', 'lib', 'rex-runner.js');
+  return new Promise((resolve) => {
+    execFile(process.execPath, [runner, '--block-state', '--sid', sid],
+      { timeout: PROBE_INTERVAL_MS, encoding: 'utf8', env: process.env }, (err, out) => {
+        const st = err ? '' : String(out || '').trim();
+        resolve(['alive', 'exited', 'gone'].includes(st) ? st : 'unknown');
       });
   });
 }
@@ -267,7 +280,7 @@ async function main() {
       } catch (_) {} // absent or malformed heartbeat.jsonl = silent
 
       // ── herdr pane probe: gone + still no result -> dead (at most once per 5 s) ──
-      if (rec.probeState === 'gone') {
+      if (rec.probeState === 'gone' || rec.probeState === 'exited') {
         rec.probeState = null;
         const hasResult = new Tail().read(rec.outboxPath).some(m => m.type === 'result');
         if (!hasResult) emitExit(3, rec.sid, 'dead');
@@ -275,9 +288,10 @@ async function main() {
       if (Date.now() >= rec.nextProbeAt) {
         rec.nextProbeAt = Date.now() + PROBE_INTERVAL_MS;
         const info = readRunnerRecord(rec.sid);
-        if (info && info.backend === 'herdr' && !rec.probing) {
+        if (info && (info.backend === 'herdr' || info.backend === 'rex') && !rec.probing) {
           rec.probing = true;
-          probeHerdrPane(rec.sid).then((st) => { rec.probing = false; rec.probeState = st; });
+          (info.backend === 'rex' ? probeRexBlock : probeHerdrPane)(rec.sid)
+            .then((st) => { rec.probing = false; rec.probeState = st; });
         }
       }
 

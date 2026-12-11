@@ -1,7 +1,7 @@
 ---
-scope: "lib/ — core advisor library modules: channel, summon, doc-queue, handover, maintenance, the herdr worker backend and related utilities"
-last_updated_by: "sid:1794235517-c19d4b seq:1"
-last_updated_ts: "2026-11-09T14:46:30Z"
+scope: "lib/ — core advisor library modules: channel, summon, doc-queue, handover, maintenance, the worker backends (rex, herdr, tmux selection) and related utilities"
+last_updated_by: "sid:1796985606-67c66e seq:1"
+last_updated_ts: "2026-12-11T10:41:08Z"
 ---
 
 # lib/
@@ -91,13 +91,31 @@ Testable selection and archiving logic for the SessionStart hook (`.claude/hooks
 
 ## worker-backend.js
 
-Backend selection for worker panes (tmux or herdr). The gate is read only at spawn time.
+Backend selection for worker sessions (rex, herdr or tmux). The gate is read only at spawn time.
 
+- `resolveBackend(env, { rexAvailable })` - returns `'herdr'`, `'rex'` or `'tmux'`. Order: the herdr gate (`isHerdrMode`); then `ADVISOR_BACKEND` `rex` or `tmux` as set (an explicit `rex` is not checked against the binary); `herdr` outside herdr mode gives `'tmux'`; otherwise `'rex'` when `rexAvailable` (default `resolveRexBin(env) !== null`), else `'tmux'`
+- `resolveRexBin(env, { exists })` - absolute path or `null`. Candidates in order: `ADVISOR_REX_BIN`, `REX_BIN_DIR/rex`, the Rex Beta app bundle binary. Never searches PATH (a Homebrew `rex` is an unrelated tool)
+- `rexGlobalArgs(env)` - `['--autostart=false', '-S', ADVISOR_REX_SERVER]` when `ADVISOR_REX_SERVER` is set, else `[]`
 - `isHerdrMode(env)` - true only when `ADVISOR_HERDR` is exactly `'1'` and `HERDR_ENV` is exactly `'1'`
-- `readRunnerBackend(runDir)` - reads the `runs/<sid>/backend` marker first, then `runner.json` `backend`; returns `'herdr'` or else `'tmux'` (also when both are missing or malformed); teardown uses it, observe reads `runner.json` for `pane_id`
+- `readRunnerBackend(runDir)` - reads the `runs/<sid>/backend` marker first, then `runner.json` `backend`; returns `'rex'`, `'herdr'` or else `'tmux'` (also when both are missing or malformed); teardown uses it, observe reads `runner.json`
 - `resolveSocketPath(env)` - `HERDR_SOCKET_PATH`, else throws with code `HERDR_NO_SOCKET`
 - `resolveHerdrBin(env)` - the one place the herdr binary is chosen: `HERDR_BIN_PATH`, else `herdr` on PATH
-- consumed by `lib/herdr-runner.js`; tests in `tests/worker-backend.test.js`
+- CLI: `node lib/worker-backend.js --print-backend` prints `resolveBackend()`; `--print-rex-bin` prints the binary path or exits 1. `bin/summon` and `bin/advisor-schedule` call both; `bin/close-worker-tab` reads the run's backend
+- consumed by `lib/rex-runner.js` and `lib/herdr-runner.js`; tests in `tests/worker-backend.test.js`
+
+## rex-runner.js
+
+Per-worker supervisor for the rex backend, used when a Rex binary resolves (see `resolveBackend`). Sets `ADVISOR_NO_REAPER=1` before loading `lib/tmux-runner.js` (reuses its sentinel, hook and `runner.json` helpers).
+
+- `--launch-from-meta --agent A --timeout-ms N [--tui]` - reads META JSON on stdin, the same shape `herdr-runner.js` takes (including `sessions[]` for ensembles); ensures the session, detaches one `--run` child per sid and returns 0 once all are spawned. Child output goes to `runs/<sid>/rex-runner.log`
+- `--run --sid S --agent A --launch-script P --prompt-file P --log-file P --timeout-ms N` - supervisor for one worker. Ends on the Stop-hook sentinel, the block exiting with a result, a block that dies with no result (`reason=pane-died`), or the hard timeout; logs `[rex-runner] worker ended reason=<reason> sid=<sid> block=<block>`
+- `--close --sid S` - closes the block recorded in `runner.json`; idempotent, exit 0 when already gone
+- `--close-self` - closes `$REX_BLOCK` only when it matches the `block_id` in `runner.json` for `$ADVISOR_SID`
+- `--block-state --sid S` - prints one of `alive`, `exited`, `gone` or `unknown` (server unreachable); exit 0
+- Session: one rex session labelled `advisor`, created under a mkdir lock; later calls address it by full `session_id`. Block label `<agent>-<sid>`, truncated to 80 characters
+- Each worker runs in a `--keep-open` block (without it the block vanishes at child exit). Blocks inherit the Rex server's environment, not the caller's, so the worker env goes through a 0600 file in the run dir, never argv
+- `runner.json`: `{pid, backend:'rex', block_id, session_id, window_id, rex_bin, rex_server, started_at}`. The `runs/<sid>/backend` marker (`rex`) is written before it and never deleted
+- consumed by `bin/summon`, `bin/close-tab`, `bin/close-worker-tab`, `bin/advisor-observe` and `bin/advisor-schedule`
 
 ## herdr-client.js
 

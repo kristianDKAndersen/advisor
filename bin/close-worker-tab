@@ -60,6 +60,15 @@ if [[ "$_herdr_backend" == "herdr" ]]; then
     node "$(dirname "${BASH_SOURCE[0]}")/../lib/herdr-runner.js" --close --sid "$sid" >/dev/null 2>&1 || true
 fi
 
+# ── Rex path ──────────────────────────────────────────────────────────────────
+# The marker file is read directly too, so rex is detected even if readRunnerBackend predates it.
+if [[ "$_HERDR_HANDLED" != "1" ]] && { [[ "$_herdr_backend" == "rex" ]] || [[ "$(cat "$runDir/backend" 2>/dev/null)" == "rex" ]]; }; then
+  _HERDR_HANDLED=1
+  _tab_trace rex-close -
+  ADVISOR_RUNS_ROOT="$(dirname "$runDir")" \
+    node "${ADVISOR_REX_RUNNER:-$(dirname "${BASH_SOURCE[0]}")/../lib/rex-runner.js}" --close --sid "$sid" >/dev/null 2>&1 || true
+fi
+
 # ── Headless tmux path ────────────────────────────────────────────────────────
 # Look for any tmux session whose name starts with "advisor-<sid>" (covers
 # both the old "advisor-<sid>" format and the new "advisor-<sid>-<agent>" format).
@@ -107,7 +116,7 @@ if [[ -f "$runnerJson" ]]; then
   ' "$runnerJson" 2>/dev/null)
   if [[ -n "$RUNNER_PID" ]] && kill -0 "$RUNNER_PID" 2>/dev/null; then
     RUNNER_ARGV=$(ps -p "$RUNNER_PID" -o args= 2>/dev/null)
-    if [[ "$RUNNER_ARGV" == *"tmux-runner.js --sid ${sid}"* || "$RUNNER_ARGV" == *"herdr-runner.js --sid ${sid}"* ]]; then
+    if [[ "$RUNNER_ARGV" == *"tmux-runner.js --sid ${sid}"* || "$RUNNER_ARGV" == *"herdr-runner.js --sid ${sid}"* || "$RUNNER_ARGV" == *"rex-runner.js --run --sid ${sid} "* ]]; then
       _tab_trace runner-kill "$RUNNER_PID"
       kill -TERM "$RUNNER_PID" 2>/dev/null || true
     fi
@@ -115,7 +124,7 @@ if [[ -f "$runnerJson" ]]; then
 fi
 
 # ── Apple Terminal (TUI) path ─────────────────────────────────────────────────
-# Skipped in herdr mode (no tty); its early exits would also skip worktree cleanup.
+# Skipped in herdr and rex mode (no tty); its early exits would also skip worktree cleanup.
 if [[ "$_HERDR_HANDLED" != "1" ]]; then
 ttyFile="$runDir/tty.txt"
 if [[ ! -f "$ttyFile" ]]; then _tab_trace no-match -; exit 0; fi

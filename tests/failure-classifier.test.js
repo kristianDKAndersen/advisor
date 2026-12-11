@@ -478,3 +478,79 @@ describe('classifySessionDir - herdr pane-died / restart logs (D4)', () => {
     expect(classifySessionDir(dir).evidence).toMatch(/herdr-runner\.log/);
   });
 });
+
+describe('classifySessionDir - rex-runner.log', () => {
+  const writeRexLog = (dir, c) => fs.writeFileSync(path.join(dir, 'rex-runner.log'), c);
+  const paneDied = { seq: 1, type: 'result', from: 'wrapper', body: JSON.stringify({ summary: 'worker exited without result (exit_code=unknown); reason=pane-died', verdict: 'blocked', paths: [] }) };
+  const timeoutLine = '[rex-runner] worker ended reason=timeout sid=abc block=block:1\n';
+
+  test('hit-timeout: rex hard-timeout line, no outbox result', () => {
+    const dir = makeSessionDir();
+    writeRexLog(dir, '[rex-runner] launch sid=abc\n' + timeoutLine);
+    const v = classifySessionDir(dir);
+    expect(v.category).toBe('hit-timeout');
+    expect(v.transient).toBe(false);
+    expect(v.evidence).toMatch(/rex-runner\.log/);
+  });
+
+  test('hit-timeout: rex timeout line with a synthetic pane-died result', () => {
+    const dir = makeSessionDir();
+    writeRexLog(dir, timeoutLine);
+    writeOutbox(dir, [paneDied]);
+    const v = classifySessionDir(dir);
+    expect(v.category).toBe('hit-timeout');
+    expect(v.evidence).toMatch(/rex-runner\.log/);
+  });
+
+  test('other rex endings are not hit-timeout', () => {
+    const dir = makeSessionDir();
+    writeRexLog(dir, '[rex-runner] worker ended reason=pane-died sid=abc block=block:1\n');
+    writeOutbox(dir, [paneDied]);
+    const v = classifySessionDir(dir);
+    expect(v.category).toBe('pane-death');
+    expect(v.evidence).not.toMatch(/timed out/);
+  });
+
+  test('TRANSIENT pane-death: Command failed: rex in rex-runner.log with a synthetic result', () => {
+    const dir = makeSessionDir();
+    writeRexLog(dir, 'boot\nCommand failed: rex run --json\n');
+    writeOutbox(dir, [paneDied]);
+    const v = classifySessionDir(dir);
+    expect(v.category).toBe('pane-death');
+    expect(v.transient).toBe(true);
+    expect(v.evidence).toMatch(/rex-runner\.log/);
+    expect(v.evidence).toMatch(/Command failed: rex run/);
+  });
+
+  test('TRANSIENT launch-death: Command failed: rex with no outbox', () => {
+    const dir = makeSessionDir();
+    writeRexLog(dir, 'Command failed: rex new advisor\n');
+    const v = classifySessionDir(dir);
+    expect(v.category).toBe('launch-death');
+    expect(v.transient).toBe(true);
+    expect(v.evidence).toMatch(/Command failed: rex new/);
+  });
+
+  test('TRANSIENT: a real rex-runner "Command failed" line plus a sealed reason=unexpected outbox is retryable', async () => {
+    const { makeCtx } = require('../lib/rex-runner');
+    const lines = [];
+    const ctx = makeCtx({ rexBin: '/fake/rex', globalArgs: [], exec: async () => ({ code: 4, stdout: '', stderr: 'no server' }), log: (l) => lines.push(l) });
+    await ctx.rex(['run', '-s', 'session:s1', '--json']);
+    const dir = makeSessionDir();
+    writeRexLog(dir, lines.join('\n') + '\n[rex-runner] worker ended reason=unexpected sid=abc block=null\n');
+    const unexpected = { seq: 1, type: 'result', from: 'wrapper', body: JSON.stringify({ summary: 'worker exited without result (exit_code=unknown); reason=unexpected', verdict: 'blocked', paths: [] }) };
+    writeOutbox(dir, [unexpected]);
+    const v = classifySessionDir(dir);
+    expect(v.category).toBe('pane-death');
+    expect(v.transient).toBe(true);
+    expect(v.evidence).toMatch(/Command failed: rex run/);
+  });
+
+  test('rex-runner.log without markers stays deterministic', () => {
+    const dir = makeSessionDir();
+    writeRexLog(dir, '[rex-runner] spawn sid=abc block=block:1\n');
+    const v = classifySessionDir(dir);
+    expect(v.category).toBe('launch-death');
+    expect(v.transient).toBe(false);
+  });
+});

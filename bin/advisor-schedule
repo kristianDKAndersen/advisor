@@ -118,13 +118,83 @@ else
   LOOP_BODY="while true; do ${SUMMON_CMD} || true; sleep ${SLEEP_SECS}; done"
 fi
 
-# ADVISOR_DRY_RUN: print the generated loop body and exit without spawning tmux.
+INNER_CMD="export ADVISOR_SCHEDULED_LOOP=1; ${LOOP_BODY}"
+
+# Backend: ADVISOR_BACKEND=rex|tmux wins, else lib/worker-backend.js; a failure or empty output means tmux.
+BACKEND="${ADVISOR_BACKEND:-}"
+if [[ "$BACKEND" != "rex" && "$BACKEND" != "tmux" ]]; then
+  BACKEND="$(node "${SCRIPT_DIR}/../lib/worker-backend.js" --print-backend 2>/dev/null || true)"
+fi
+REX_BIN=""
+REX_GARGS=()
+if [[ "$BACKEND" == "rex" ]]; then
+  REX_BIN="${ADVISOR_REX_BIN:-$(node "${SCRIPT_DIR}/../lib/worker-backend.js" --print-rex-bin 2>/dev/null || true)}"
+  if [[ -z "$REX_BIN" || ! -e "$REX_BIN" ]]; then BACKEND="tmux"; fi
+  if [[ -n "${ADVISOR_REX_SERVER:-}" ]]; then REX_GARGS=(--autostart=false -S "$ADVISOR_REX_SERVER"); fi
+fi
+REX_LABEL="sched-${SID}"
+# A rex block inherits the server env, not ours: carry PATH over and drop the claude-in-claude vars.
+REX_ENV_EXPORTS=""
+while IFS='=' read -r k v; do
+  [[ "$k" =~ ^ADVISOR_[A-Za-z0-9_]+$ ]] && REX_ENV_EXPORTS+="export ${k}=$(printf '%q' "$v"); "
+done < <(env)
+REX_INNER="unset CLAUDECODE CLAUDE_CODE_SESSION_ID CLAUDE_CODE_SSE_PORT CLAUDE_CODE_CHILD_SESSION CLAUDE_CODE_ENTRYPOINT SSE_PORT CHILD_SESSION ENTRYPOINT; export PATH=$(printf '%q' "$PATH"); ${REX_ENV_EXPORTS}${INNER_CMD}"
+
+# Session "advisor" (full id, as rex-runner does); creates it when missing. No lock, see changes.md.
+rex_session_id() {
+  local js='const j=JSON.parse(require("fs").readFileSync(0,"utf8"));const l=Array.isArray(j)?j:(j.sessions||[]);const h=l.find(x=>x&&x.label==="advisor"&&x.session_id);console.log(h?h.session_id:"")'
+  local out id
+  out="$("$REX_BIN" ${REX_GARGS[@]+"${REX_GARGS[@]}"} ls --json 2>/dev/null)" || return 1
+  id="$(printf '%s' "$out" | node -e "$js" 2>/dev/null || true)"
+  if [[ -z "$id" ]]; then
+    out="$("$REX_BIN" ${REX_GARGS[@]+"${REX_GARGS[@]}"} new advisor --json --cwd "$PWD" 2>/dev/null)" || return 1
+    id="$(printf '%s' "$out" | node -e 'console.log(JSON.parse(require("fs").readFileSync(0,"utf8")).session_id||"")' 2>/dev/null || true)"
+  fi
+  [[ -n "$id" ]] && echo "$id"
+}
+
+# Block id of an existing block labelled sched-<sid> (any session); empty when none.
+rex_find_block() {
+  local js='const want=process.argv[1];let hit="";(function w(o){if(hit||!o||typeof o!=="object")return;if(!Array.isArray(o)&&o.label===want){const id=o.block_id;if(typeof id==="string"&&id){hit=id;return}}for(const v of Object.values(o))w(v)})(JSON.parse(require("fs").readFileSync(0,"utf8")));console.log(hit)'
+  local out
+  out="$("$REX_BIN" ${REX_GARGS[@]+"${REX_GARGS[@]}"} block ls -A --json 2>/dev/null)" || return 0
+  printf '%s' "$out" | node -e "$js" "$REX_LABEL" 2>/dev/null || true
+}
+
+# ADVISOR_DRY_RUN: print the generated loop body (plus the rex run line under rex) and exit.
 if [[ "${ADVISOR_DRY_RUN:-}" == "1" ]]; then
   echo "$LOOP_BODY"
+  if [[ "$BACKEND" == "rex" ]]; then
+    printf 'rex:'
+    printf ' %q' "$REX_BIN" ${REX_GARGS[@]+"${REX_GARGS[@]}"} run -s "<advisor-session>" --focus=false --keep-open --shell=none --label "$REX_LABEL" --cwd "$PWD" --json -- /bin/bash -c "$REX_INNER"
+    echo
+  fi
   exit 0
 fi
 
-INNER_CMD="export ADVISOR_SCHEDULED_LOOP=1; ${LOOP_BODY}"
+if [[ "$BACKEND" == "rex" ]]; then
+  EXISTING_BLOCK="$(rex_find_block)"
+  if [[ -n "$EXISTING_BLOCK" ]]; then
+    PROC="$("$REX_BIN" ${REX_GARGS[@]+"${REX_GARGS[@]}"} block call -b "$EXISTING_BLOCK" process '{}' 2>/dev/null || true)"
+    if printf '%s' "$PROC" | node -e 'const j=JSON.parse(require("fs").readFileSync(0,"utf8"));process.exit(j.last_exit!=null?0:1)' 2>/dev/null; then
+      "$REX_BIN" ${REX_GARGS[@]+"${REX_GARGS[@]}"} block close "$EXISTING_BLOCK" >/dev/null 2>&1 || true
+      EXISTING_BLOCK=""
+    fi
+  fi
+  if [[ -n "$EXISTING_BLOCK" ]]; then
+    if [[ "$REPLACE" == true ]]; then
+      "$REX_BIN" ${REX_GARGS[@]+"${REX_GARGS[@]}"} block close "$EXISTING_BLOCK" >/dev/null 2>&1 || true
+    else
+      echo "advisor-schedule: a loop for sid ${SID} already exists — terminate it first, or pass --replace." >&2
+      exit 1
+    fi
+  fi
+  REX_SESSION="$(rex_session_id)" || { echo "advisor-schedule: cannot reach rex server." >&2; exit 1; }
+  if [[ -z "$REX_SESSION" ]]; then echo "advisor-schedule: no rex session id." >&2; exit 1; fi
+  "$REX_BIN" ${REX_GARGS[@]+"${REX_GARGS[@]}"} run -s "$REX_SESSION" --focus=false --keep-open --shell=none --label "$REX_LABEL" --cwd "$PWD" --json -- /bin/bash -c "$REX_INNER" >/dev/null
+  echo "advisor-schedule: started rex block '${REX_LABEL}' (interval=${INTERVAL}, once=${ONCE})."
+  exit 0
+fi
 
 # Per-sid dedup guard: find an existing tmux session or window already named
 # for this sid, whether it was created via the new-session or new-window path.
